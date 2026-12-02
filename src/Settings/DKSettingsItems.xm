@@ -1,14 +1,11 @@
-//
-//  DKSettingsItems.xm
-//  设置项工厂与项上的标记（ⓘ 说明、单选类型、值声明、值变化回调与备份标记）。
-//  标准工厂建项时同时声明落盘值；写入后统一调项上的 onChange，恢复写入后也调同一个。
-//  回调先看 isEnable：灰显项由页面 hook 拦住点击，这里再兜底，锁解除后无需重建回调。
-//
+// DKSettingsItems.xm — 设置项工厂与项上的关联标记（ⓘ 文案、单选、落盘值、回调与各类标记）。
 
 #import "DKSettingsInternal.h"
 #import "DKAdjustRange.h"
 #import <math.h>
 #import <objc/runtime.h>
+
+// 各工厂的回调先判 isEnable：灰显项由页面 hook 拦住点击，这里再兜底，锁解除后无需重建回调。
 
 static char kDKInfoKey;
 static char kDKChoiceKey;
@@ -122,7 +119,6 @@ static AWESettingItemModel *DKMakeItem(NSString *key, NSString *title, NSInteger
     return item;
 }
 
-// 当前页列表里显示该项的可见行。
 static UITableViewCell *DKSettingsCellForItem(UIViewController *presenter, AWESettingItemModel *item) {
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:presenter.view];
     while (queue.count) {
@@ -157,6 +153,34 @@ static void DKPresentFromSettings(UIViewController *presenter, UIViewController 
         popover.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds), CGRectGetMidY(presenter.view.bounds), 1, 1);
     }
     [presenter presentViewController:controller animated:YES completion:nil];
+}
+
+#pragma mark - 锁定显示
+
+// 存值越界或未设置时按第 0 项显示，与 DKMakeChoiceItem 一致。
+static NSString *DKOptionText(NSArray<NSString *> *options, NSInteger index) {
+    return options[index >= 0 && index < (NSInteger)options.count ? index : 0];
+}
+
+BOOL DKSettingsShowValue(AWESettingItemModel *item, NSNumber *lockedValue) {
+    NSArray<DKSettingsValue *> *values = DKSettingsItemValues(item);
+    DKSettingsValue *spec = values.firstObject;
+    if (values.count != 1 || !((spec.kind == DKSettingsValueKindBool && item.cellType == 6)
+        || (spec.kind == DKSettingsValueKindInteger && DKSettingsItemIsChoice(item)))) return NO;
+    id raw = lockedValue ?: [spec currentValueInStore:NSUserDefaults.standardUserDefaults];
+    NSInteger value = raw == NSNull.null ? 0 : [raw integerValue];
+    if (DKSettingsItemIsChoice(item)) {
+        DKSettingsDescribe describe = DKSettingsItemDescribe(item);
+        if (!describe) return NO;
+        NSString *text = describe(@[ @(value) ], YES);
+        if ([item.detail isEqualToString:text]) return NO;
+        item.detail = text;
+        return YES;
+    }
+    BOOL on = value != 0;
+    if (item.isSwitchOn == on) return NO;
+    item.isSwitchOn = on;
+    return YES;
 }
 
 #pragma mark - 开关
@@ -249,11 +273,6 @@ static AWESettingItemModel *DKMakeChoiceItem(NSString *key, NSString *title, NSA
     return item;
 }
 
-// 存值越界或未设置时按第 0 项显示，与 DKMakeChoiceItem 一致。
-static NSString *DKOptionText(NSArray<NSString *> *options, NSInteger index) {
-    return options[index >= 0 && index < (NSInteger)options.count ? index : 0];
-}
-
 AWESettingItemModel *DKMakeChoiceConfirm(NSString *key, NSString *title, NSArray<NSString *> *options,
                                          void (^confirm)(NSInteger index, UIViewController *presenter, dispatch_block_t commit)) {
     NSInteger current = [NSUserDefaults.standardUserDefaults integerForKey:key];
@@ -274,33 +293,45 @@ AWESettingItemModel *DKMakeChoice(NSString *key, NSString *title, NSArray<NSStri
 
 #pragma mark - 文字输入
 
+// 输入弹窗的文案：message 为空时按长度上限生成说明；留空时行右侧显示 emptyDetail，清空按钮标题为 resetTitle。
+@interface _DKTextPrompt : NSObject
+@property (nonatomic, copy) NSString *placeholder;
+@property (nonatomic, copy) NSString *message;
+@property (nonatomic, copy) NSString *emptyDetail;
+@property (nonatomic, copy) NSString *resetTitle;
+@end
+
+@implementation _DKTextPrompt
+@end
+
 static NSString *DKTextCurrent(DKSettingsValue *value) {
     id current = [value currentValueInStore:NSUserDefaults.standardUserDefaults];
     return [current isKindOfClass:NSString.class] ? current : nil;
 }
 
-static void DKTextCommit(AWESettingItemModel *item, DKSettingsValue *value, id normalized, dispatch_block_t onChange) {
+static void DKTextCommit(AWESettingItemModel *item, DKSettingsValue *value, _DKTextPrompt *prompt, id normalized,
+                         dispatch_block_t onChange) {
     [value writeValue:normalized toStore:NSUserDefaults.standardUserDefaults];
-    item.detail = DKTextCurrent(value) ?: @"默认";
+    item.detail = DKTextCurrent(value) ?: prompt.emptyDetail;
     DKSettingsReloadCurrentPage();
     if (onChange) onChange();
 }
 
 // 超宽或含换行时保留输入、换上原因重新弹出，不让用户的输入丢掉。
 static void DKPresentTextInput(AWESettingItemModel *item, DKSettingsValue *value, NSString *title,
-                               NSString *placeholder, NSString *draft, NSString *problem) {
+                               _DKTextPrompt *prompt, NSString *draft, NSString *problem) {
     UIViewController *presenter = DKSettingsCurrentPage();
     if (!presenter) return;
     NSUInteger maxWidth = value.maxWidth;
-    NSString *hint = [NSString stringWithFormat:@"最多 %lu 个汉字或 %lu 个字母数字，留空为「%@」。",
-                      (unsigned long)(maxWidth / 2), (unsigned long)maxWidth, placeholder];
+    NSString *hint = prompt.message ?: [NSString stringWithFormat:@"最多 %lu 个汉字或 %lu 个字母数字，留空为「%@」。",
+                      (unsigned long)(maxWidth / 2), (unsigned long)maxWidth, prompt.placeholder];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:problem ? [NSString stringWithFormat:@"%@\n%@", problem, hint] : hint
                                                             preferredStyle:UIAlertControllerStyleAlert];
     NSString *current = DKTextCurrent(value);
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.text = draft ?: current;
-        field.placeholder = placeholder;
+        field.placeholder = prompt.placeholder;
         field.clearButtonMode = UITextFieldViewModeWhileEditing;
         field.returnKeyType = UIReturnKeyDone;
     }];
@@ -310,9 +341,9 @@ static void DKPresentTextInput(AWESettingItemModel *item, DKSettingsValue *value
     dispatch_block_t onChange = DKSettingsItemOnChange(item);
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     if (current) {
-        [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认" style:UIAlertActionStyleDestructive
+        [alert addAction:[UIAlertAction actionWithTitle:prompt.resetTitle style:UIAlertActionStyleDestructive
                                                 handler:^(__unused UIAlertAction *action) {
-            DKTextCommit(weakItem, value, NSNull.null, onChange);
+            DKTextCommit(weakItem, value, prompt, NSNull.null, onChange);
         }]];
     }
     [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
@@ -323,30 +354,48 @@ static void DKPresentTextInput(AWESettingItemModel *item, DKSettingsValue *value
         if (!normalized) {
             // 等这个弹窗收完再弹，present 不能压在 dismiss 动画上。
             dispatch_async(dispatch_get_main_queue(), ^{
-                DKPresentTextInput(weakItem, value, title, placeholder, text,
+                DKPresentTextInput(weakItem, value, title, prompt, text,
                                    [reason isEqualToString:@"文字过长"] ? @"文字超出长度。" : @"不能包含换行或控制字符。");
             });
             return;
         }
-        DKTextCommit(weakItem, value, normalized, onChange);
+        DKTextCommit(weakItem, value, prompt, normalized, onChange);
     }]];
     [presenter presentViewController:alert animated:YES completion:nil];
 }
 
-AWESettingItemModel *DKMakeTextInput(NSString *key, NSString *title, NSString *placeholder, NSUInteger maxWidth) {
+static AWESettingItemModel *DKMakeTextInputItem(NSString *key, NSString *title, NSUInteger maxWidth, _DKTextPrompt *prompt) {
     DKSettingsValue *value = [DKSettingsValue stringWithKey:key maxWidth:maxWidth];
-    // cellType 26：可点击、右侧显示 detail 与箭头。
     AWESettingItemModel *item = DKMakeItem(key, title, 26);
-    item.detail = DKTextCurrent(value) ?: @"默认";
+    item.detail = DKTextCurrent(value) ?: prompt.emptyDetail;
 
     __weak AWESettingItemModel *weakItem = item;
     item.cellTappedBlock = ^{
         if (!weakItem.isEnable) return;
-        DKPresentTextInput(weakItem, value, title, placeholder, nil, nil);
+        DKPresentTextInput(weakItem, value, title, prompt, nil, nil);
     };
+    NSString *emptyDetail = prompt.emptyDetail;
     return DKSettingsWithValues(item, @[ value ], ^NSString *(NSArray *values, __unused BOOL brief) {
-        return [values[0] isKindOfClass:NSString.class] ? values[0] : @"默认";
+        return [values[0] isKindOfClass:NSString.class] ? values[0] : emptyDetail;
     });
+}
+
+AWESettingItemModel *DKMakeTextInput(NSString *key, NSString *title, NSString *placeholder, NSUInteger maxWidth) {
+    _DKTextPrompt *prompt = [_DKTextPrompt new];
+    prompt.placeholder = placeholder;
+    prompt.emptyDetail = @"默认";
+    prompt.resetTitle = @"恢复默认";
+    return DKMakeTextInputItem(key, title, maxWidth, prompt);
+}
+
+AWESettingItemModel *DKMakeTextInputWithPrompt(NSString *key, NSString *title, NSString *placeholder, NSUInteger maxWidth,
+                                               NSString *message, NSString *emptyDetail, NSString *resetTitle) {
+    _DKTextPrompt *prompt = [_DKTextPrompt new];
+    prompt.placeholder = placeholder;
+    prompt.message = message;
+    prompt.emptyDetail = emptyDetail ?: @"默认";
+    prompt.resetTitle = resetTitle ?: @"恢复默认";
+    return DKMakeTextInputItem(key, title, maxWidth, prompt);
 }
 
 AWESettingItemModel *DKMakeGlassChoice(NSString *key, NSString *clearKey, NSString *title, void (^onChange)(void)) {
@@ -375,12 +424,27 @@ static NSInteger DKClampSliderValue(NSInteger value, DKAdjustBounds bounds) {
     return MIN(bounds.maximum, MAX(bounds.minimum, value));
 }
 
+// 弹窗读数：数值，提示非空时后附「 · 提示」（次级色、小一号）。
+static NSAttributedString *DKSliderReadoutText(NSString *detail, NSString *note) {
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:detail ?: @"" attributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: UIColor.labelColor,
+    }];
+    if (note.length) {
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:[@" · " stringByAppendingString:note] attributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:13.0],
+            NSForegroundColorAttributeName: UIColor.secondaryLabelColor,
+        }]];
+    }
+    return text;
+}
+
 // 滑条范围与说明在显示、点开、onChange 时求值，可随「扩展所有缩放与位移」变化；
-// 落盘值按 declared 声明，备份能容纳任一状态下写入的值。
+// 落盘值按 declared 声明，备份能容纳任一状态下写入的值。note 非空时弹窗读数后附一段提示，随拖动刷新。
 static AWESettingItemModel *DKMakeBoundedSlider(NSString *key, NSString *title, DKSliderMessageBlock message,
                                                 DKAdjustBounds declared, DKSliderBoundsBlock bounds,
                                                 NSInteger defaultValue, DKSliderDetailBlock detailBlock,
-                                                void (^onChange)(NSInteger value)) {
+                                                DKSliderDetailBlock note, void (^onChange)(NSInteger value)) {
     defaultValue = DKClampSliderValue(defaultValue, declared);
     NSInteger (^currentValue)(void) = ^NSInteger {
         NSNumber *stored = [NSUserDefaults.standardUserDefaults objectForKey:key];
@@ -392,6 +456,7 @@ static AWESettingItemModel *DKMakeBoundedSlider(NSString *key, NSString *title, 
 
     __weak AWESettingItemModel *weakItem = item;
     void (^onChangeCopy)(NSInteger) = [onChange copy];
+    DKSliderDetailBlock noteCopy = [note copy];
     DKSettingsWithValues(item, @[ [DKSettingsValue integerWithKey:key minimum:declared.minimum maximum:declared.maximum] ],
         ^NSString *(NSArray *values, __unused BOOL brief) {
             NSInteger value = values[0] == NSNull.null ? defaultValue : [values[0] integerValue];
@@ -415,10 +480,11 @@ static AWESettingItemModel *DKMakeBoundedSlider(NSString *key, NSString *title, 
         box.preferredContentSize = CGSizeMake(250.0, 68.0);
 
         UILabel *readout = [[UILabel alloc] init];
-        readout.text = detailBlock(value);
+        readout.attributedText = DKSliderReadoutText(detailBlock(value), noteCopy ? noteCopy(value) : nil);
         readout.textAlignment = NSTextAlignmentCenter;
-        readout.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
         readout.translatesAutoresizingMaskIntoConstraints = NO;
+        // 弹窗以优先级 250 把内容宽度约束为 preferredContentSize；读数横向紧贴文字的优先级低于它，内容不按文字收窄。
+        [readout setContentHuggingPriority:UILayoutPriorityDefaultLow - 1 forAxis:UILayoutConstraintAxisHorizontal];
         [box.view addSubview:readout];
 
         UISlider *slider = [[UISlider alloc] init];
@@ -443,7 +509,7 @@ static AWESettingItemModel *DKMakeBoundedSlider(NSString *key, NSString *title, 
 
         void (^applyValue)(float, BOOL) = ^(float raw, BOOL finish) {
             NSInteger next = DKClampSliderValue((NSInteger)lroundf(raw), range);
-            readout.text = detailBlock(next);
+            readout.attributedText = DKSliderReadoutText(detailBlock(next), noteCopy ? noteCopy(next) : nil);
             [NSUserDefaults.standardUserDefaults setInteger:next forKey:key];
             if (onChangeCopy) onChangeCopy(next);
             if (!finish) return;
@@ -465,14 +531,13 @@ static AWESettingItemModel *DKMakeBoundedSlider(NSString *key, NSString *title, 
     return item;
 }
 
-// 范围固定的滑条。
 static AWESettingItemModel *DKMakeFixedSlider(NSString *key, NSString *title, NSString *message,
                                               NSInteger minimum, NSInteger maximum, NSInteger defaultValue,
                                               DKSliderDetailBlock detailBlock, void (^onChange)(NSInteger value)) {
     DKAdjustBounds fixed = { minimum, MAX(minimum, maximum) };
     NSString *messageCopy = [message copy];
     return DKMakeBoundedSlider(key, title, ^NSString *{ return messageCopy; }, fixed,
-                               ^DKAdjustBounds { return fixed; }, defaultValue, detailBlock, onChange);
+                               ^DKAdjustBounds { return fixed; }, defaultValue, detailBlock, nil, onChange);
 }
 
 static NSString *DKPercentSliderDetail(NSInteger percent) {
@@ -505,6 +570,12 @@ AWESettingItemModel *DKMakeRangeSlider(NSString *key, NSString *title, NSString 
 
 AWESettingItemModel *DKMakeAdjustSlider(NSString *key, NSString *title, NSString *message,
                                         void (^onChange)(NSInteger value)) {
+    return DKMakeAdjustSliderWithNote(key, title, message, nil, onChange);
+}
+
+AWESettingItemModel *DKMakeAdjustSliderWithNote(NSString *key, NSString *title, NSString *message,
+                                                NSString *(^note)(NSInteger value),
+                                                void (^onChange)(NSInteger value)) {
     DKAdjustKind kind = DKAdjustKindForKey(key);
     NSString *messageCopy = [message copy];
     DKSliderMessageBlock fullMessage = ^NSString * {
@@ -518,7 +589,7 @@ AWESettingItemModel *DKMakeAdjustSlider(NSString *key, NSString *title, NSString
     return DKMakeBoundedSlider(key, title, fullMessage,
                                DKAdjustExtendedBounds(key), ^DKAdjustBounds { return DKAdjustEffectiveBounds(key); },
                                DKAdjustDefaultValue(key),
-                               ^NSString *(NSInteger value) { return DKAdjustValueText(kind, value); }, onChange);
+                               ^NSString *(NSInteger value) { return DKAdjustValueText(kind, value); }, note, onChange);
 }
 
 #pragma mark - 动作

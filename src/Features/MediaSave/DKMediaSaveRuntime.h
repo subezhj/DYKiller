@@ -1,4 +1,4 @@
-// 媒体保存入口共用的运行时工具：签名核对、按类名前缀找控制器。
+// DKMediaSaveRuntime.h — 媒体保存入口共用的运行时工具：签名核对与按类名前缀找控制器。
 #ifndef DKMediaSaveRuntime_h
 #define DKMediaSaveRuntime_h
 
@@ -16,6 +16,8 @@ BOOL DKMediaClassHasPrefix(id object, NSString *prefix);
 UIViewController *DKMediaControllerForResponder(UIResponder *responder, NSString *prefix);
 // 从前台窗口根控制器沿 presented 链与子控制器查找类名以 prefix 开头的控制器。
 UIViewController *DKMediaFindController(NSString *prefix);
+// 限定到已知场景；scene 为空时返回 nil。
+UIViewController *DKMediaFindControllerInScene(NSString *prefix, UIWindowScene *scene);
 
 #ifdef __cplusplus
 }

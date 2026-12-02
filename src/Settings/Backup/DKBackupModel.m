@@ -1,19 +1,34 @@
-//
-//  DKBackupModel.m
-//
+// DKBackupModel.m — 备份项、备份文档与恢复计划的模型实现。
 
 #import "DKBackupModel.h"
 
 static NSString *const kDKUnknownSettingReason = @"当前版本没有此设置";
 static NSString *const kDKGlassReason = @"需 iOS 26+";
 
-// 没有自定义文案的项按值的种类给出默认文案。
 static NSString *DKDefaultText(DKSettingsValue *value, id normalized, BOOL brief) {
     switch (value.kind) {
         case DKSettingsValueKindBool:
             return [normalized isKindOfClass:NSNumber.class] && [normalized boolValue] ? @"开" : @"关";
         case DKSettingsValueKindInteger:
             return [normalized isKindOfClass:NSNumber.class] ? [normalized stringValue] : @"未设置";
+        case DKSettingsValueKindIntegerMap: {
+            NSDictionary *map = [normalized isKindOfClass:NSDictionary.class] ? normalized : @{};
+            if (brief) return [NSString stringWithFormat:@"已配置 %lu 项", (unsigned long)map.count];
+            NSMutableArray *parts = [NSMutableArray array];
+            for (NSString *identifier in [map.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                [parts addObject:[NSString stringWithFormat:@"%@=%@", identifier, map[identifier]]];
+            }
+            return parts.count ? [parts componentsJoinedByString:@"、"] : @"未配置";
+        }
+        case DKSettingsValueKindStringMap: {
+            NSDictionary *map = [normalized isKindOfClass:NSDictionary.class] ? normalized : @{};
+            if (brief) return [NSString stringWithFormat:@"已命名 %lu 项", (unsigned long)map.count];
+            NSMutableArray *parts = [NSMutableArray array];
+            for (NSString *identifier in [map.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                [parts addObject:[NSString stringWithFormat:@"%@=%@", identifier, map[identifier]]];
+            }
+            return parts.count ? [parts componentsJoinedByString:@"、"] : @"未命名";
+        }
         case DKSettingsValueKindIDSet: {
             NSArray *ids = [normalized isKindOfClass:NSArray.class] ? normalized : @[];
             if (ids.count == 0) return @"未选择";
@@ -22,6 +37,7 @@ static NSString *DKDefaultText(DKSettingsValue *value, id normalized, BOOL brief
         }
         case DKSettingsValueKindImage:
             return [normalized isKindOfClass:NSData.class] ? @"已自定义" : @"默认";
+        case DKSettingsValueKindColor:
         case DKSettingsValueKindString:
             return [normalized isKindOfClass:NSString.class] ? normalized : @"默认";
     }
@@ -146,6 +162,9 @@ static BOOL DKDocumentRawValue(DKBackupDocument *document, DKSettingsValue *valu
     switch (value.kind) {
         case DKSettingsValueKindBool:
         case DKSettingsValueKindInteger:
+        case DKSettingsValueKindIntegerMap:
+        case DKSettingsValueKindStringMap:
+        case DKSettingsValueKindColor:
         case DKSettingsValueKindString: section = document.settings; break;
         case DKSettingsValueKindIDSet: section = document.sets; break;
         case DKSettingsValueKindImage:
@@ -189,6 +208,9 @@ DKBackupPlan *DKBackupMakePlan(DKBackupDocument *document, NSArray<DKBackupEntry
             switch (value.kind) {
                 case DKSettingsValueKindBool:
                 case DKSettingsValueKindInteger:
+                case DKSettingsValueKindIntegerMap:
+                case DKSettingsValueKindStringMap:
+                case DKSettingsValueKindColor:
                 case DKSettingsValueKindString: [claimedSettings addObject:value.key]; break;
                 case DKSettingsValueKindIDSet: [claimedSets addObject:value.key]; break;
                 case DKSettingsValueKindImage: [claimedFiles addObject:value.key]; break;

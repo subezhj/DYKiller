@@ -1,10 +1,10 @@
-//
-//  DKBackupCodec.m
-//
+// DKBackupCodec.m — 备份文档的编码、解析与文件读写实现。
 
 #import "DKBackupCodec.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <ImageIO/ImageIO.h>
+#import "DKSVGImage.h"
+#import "DKKeys.h"
 
 NSString *const DKBackupErrorDomain = @"DYKiller.Backup";
 const unsigned long long DKBackupMaxFileBytes = 16ULL * 1024 * 1024;
@@ -12,7 +12,6 @@ const unsigned long long DKBackupMaxFileBytes = 16ULL * 1024 * 1024;
 static NSString *const kDKFormat = @"DYKiller.settings-backup";
 static const NSInteger kDKFormatVersion = 1;
 
-// 结构上限：嵌套深度、各节条数、键长与来源字段长度。
 static const NSUInteger kDKMaxDepth = 32;
 static const NSUInteger kDKMaxSettings = 2048;
 static const NSUInteger kDKMaxSets = 256;
@@ -71,6 +70,9 @@ static NSDictionary *DKFileRecord(DKSettingsValue *value, NSData *data) {
         type = [(__bridge NSString *)CGImageSourceGetType(source) copy];
         CFRelease(source);
     }
+    if (!type && [value.imageTypes containsObject:@"public.svg-image"] && DKSVGImageInspect(data, NULL, NULL)) {
+        type = @"public.svg-image";
+    }
     return @{
         @"type": type ?: value.imageTypes.firstObject ?: @"public.data",
         @"bytes": @(data.length),
@@ -108,6 +110,9 @@ NSData *DKBackupEncode(NSArray<DKBackupEntry *> *entries, id<DKSettingsStore> st
             switch (value.kind) {
                 case DKSettingsValueKindBool:
                 case DKSettingsValueKindInteger:
+                case DKSettingsValueKindIntegerMap:
+                case DKSettingsValueKindStringMap:
+                case DKSettingsValueKindColor:
                 case DKSettingsValueKindString: settings[value.key] = current; break;
                 case DKSettingsValueKindIDSet: sets[value.key] = current; break;
                 case DKSettingsValueKindImage:
@@ -133,7 +138,6 @@ NSData *DKBackupEncode(NSArray<DKBackupEntry *> *entries, id<DKSettingsStore> st
 
 #pragma mark - 解码
 
-// 解析前先线性扫一遍括号嵌套深度。
 static BOOL DKDepthWithinLimit(NSData *data) {
     const uint8_t *bytes = data.bytes;
     NSUInteger depth = 0;
@@ -237,7 +241,17 @@ DKBackupDocument *DKBackupDecode(NSData *data, NSError **error) {
     document.source = source;
     id createdAt = root[@"createdAt"];
     if ([createdAt isKindOfClass:NSString.class]) document.createdAt = [DKDateFormatter() dateFromString:createdAt];
-    document.settings = settings;
+    NSMutableDictionary *migrated = [settings mutableCopy];
+    NSDictionary *masterModes = @{ DKKeyPlaybackRemoveAllAnchors: DKKeyPlaybackAllAnchorsMode,
+                                  DKKeyPlaybackRemoveAllBottomBars: DKKeyPlaybackAllBottomBarsMode };
+    for (NSString *oldKey in masterModes) {
+        id old = settings[oldKey];
+        if (![old isKindOfClass:NSNumber.class] || ([old integerValue] != 0 && [old integerValue] != 1)) continue;
+        NSString *newKey = masterModes[oldKey];
+        if (!migrated[newKey]) migrated[newKey] = [old boolValue] ? @2 : @0;
+        [migrated removeObjectForKey:oldKey];
+    }
+    document.settings = migrated;
     document.sets = sets;
 
     NSMutableDictionary *files = [NSMutableDictionary dictionary];
@@ -282,7 +296,10 @@ DKBackupDocument *DKBackupDefaultsDocument(NSArray<DKBackupEntry *> *entries) {
             switch (value.kind) {
                 case DKSettingsValueKindBool:
                 case DKSettingsValueKindInteger:
+                case DKSettingsValueKindColor:
                 case DKSettingsValueKindString: settings[value.key] = NSNull.null; break;
+                case DKSettingsValueKindIntegerMap: settings[value.key] = @{}; break;
+                case DKSettingsValueKindStringMap: settings[value.key] = @{}; break;
                 case DKSettingsValueKindIDSet: sets[value.key] = @[]; break;
                 case DKSettingsValueKindImage: files[value.key] = NSNull.null; break;
             }

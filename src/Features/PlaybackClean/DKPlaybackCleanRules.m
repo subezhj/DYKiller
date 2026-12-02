@@ -1,15 +1,8 @@
-//
-//  DKPlaybackCleanRules.m
-//  DYKiller
-//
-//  识别口径（40.7.0 实机，见 docs/playback-clean.md）：
-//   - 整行项按元素类判定；锚点、模板底栏、抖音精选、私信回复栏再按元素自带的标识区分。
-//   - 标签元素的三个子视图取元素自己的属性；好友推荐是关系标签里只剩好友推荐视图可见的形态。
-//   - 昵称右侧标签取作者元素标签管理器的已激活组件及其 tagView。
-//
+// DKPlaybackCleanRules.m — 播放页元素的识别：整行按元素类及业务标识区分，标签子视图取元素属性，昵称右侧标签取标签管理器已激活组件。
 
 #import "DKPlaybackCleanRules.h"
 #import "DKKeys.h"
+#import "DKUtils.h"
 
 static id DKCleanValue(id object, NSString *key) {
     if (!object || key.length == 0) return nil;
@@ -62,6 +55,19 @@ UIView *DKCleanRowForView(UIView *view) {
     return nil;
 }
 
+NSString *DKCleanAnchorName(UIView *row) {
+    UIView *anchorView = DKCleanFindView(row, NSClassFromString(@"AWEFeedTemplateAnchorViewV2"), 4);
+    return DKCleanString(DKCleanValue(anchorView, @"templateAnchorInfo"), @"name");
+}
+
+BOOL DKCleanIsBottomRow(UIView *row) {
+    if (!DKCleanRowElement(row)) return NO;
+    UIViewController *controller = DKPlayInteractionControllerForView(row);
+    UIView *container = DKCleanViewValue(controller, @"bottomContainerView");
+    return [container isKindOfClass:UIStackView.class] && row.superview == container
+        && [((UIStackView *)container).arrangedSubviews containsObject:row];
+}
+
 // 锚点：templateAnchorInfo.name，拍同款的名字末尾带空格，比对前去空白。
 static NSString *DKCleanAnchorKey(UIView *row) {
     static NSDictionary<NSString *, NSString *> *map;
@@ -71,7 +77,11 @@ static NSString *DKCleanAnchorKey(UIView *row) {
             @"music_star":  DKKeyPlaybackMusicAnchorMode,
             @"poi_poi":     DKKeyPlaybackLocationMode,
             @"prop_effect": DKKeyPlaybackPropEffectMode,
+            // 模板 / AI 写真类拍同款（type 1003），与特效道具类同归拍同款。
+            @"prop_template": DKKeyPlaybackPropEffectMode,
             @"game_pad":    DKKeyPlaybackGameTagMode,
+            // 付费视频与付费合集共用此锚点业务号。
+            @"entertainment_product": DKKeyPlaybackPaidContentMode,
         };
     });
     UIView *anchorView = DKCleanFindView(row, NSClassFromString(@"AWEFeedTemplateAnchorViewV2"), 4);
@@ -88,7 +98,6 @@ static NSString *DKCleanAnchorKey(UIView *row) {
     return name ? map[name] : nil;
 }
 
-// 底部模板栏：元素 identifier。
 static NSString *DKCleanTemplateBarKey(id element) {
     static NSDictionary<NSString *, NSString *> *map;
     static dispatch_once_t once;
@@ -112,17 +121,31 @@ NSString *DKCleanKeyForRow(UIView *row) {
     if (DKCleanIsKind(element, @"AWEPlayInteractionMusicInfoAiRefactorElement")
         || DKCleanIsKind(element, @"AWEPlayInteractionMusicInfoElement")) return DKKeyPlaybackMusicInfoMode;
     if (DKCleanIsKind(element, @"AWEPlayInteractionNewDiversionBarBottomElement")) return DKKeyPlaybackAppDownloadMode;
+    if (DKCleanIsKind(element, @"AWEPlayInteractionRelatedVideoNewBottomElement")) return DKKeyPlaybackRelatedVideoMode;
     if (DKCleanIsKind(element, @"AWEPlayInteractionAnchorElement")) return DKCleanAnchorKey(row);
     if (DKCleanIsKind(element, @"AWETemplateNewBottomElement")) return DKCleanTemplateBarKey(element);
     // 搜索详情等页的合集栏（identifier 固定为 compilation_detail），与模板底栏的 playlet_bar 同归视频合集。
     if (DKCleanIsKind(element, @"AWEPlayInteractionNewMixVideoInfoElement")) return DKKeyPlaybackVideoCollectionMode;
     if (DKCleanIsKind(element, @"AWEPlayInteractionTagsElementV2")) {
-        return [DKCleanString(element, @"businessID") isEqualToString:@"daily_recommend"] ? DKKeyPlaybackSelectedMode : nil;
+        NSString *businessID = DKCleanString(element, @"businessID");
+        if ([businessID isEqualToString:@"daily_recommend"]) return DKKeyPlaybackSelectedMode;
+        // 朋友页文案上方的「朋友」标记与关注标签（你的关注、互相关注等，朋友页精简）。
+        if ([businessID isEqualToString:@"familiar_feed_mate_relation_tag"]) return DKKeyFriendRelationTagMode;
+        if ([businessID isEqualToString:@"familiar_feed_relation_tag"]) return DKKeyFriendFollowTagMode;
+        return nil;
     }
     if (DKCleanIsKind(element, @"AWEPlayInteractionBottomButtonElement")) {
-        return [DKCleanString(element, @"identifier") isEqualToString:@"unread_video_im"] ? DKKeyPlaybackQuickReplyMode : nil;
+        NSString *identifier = DKCleanString(element, @"identifier");
+        if ([identifier isEqualToString:@"unread_video_im"]) return DKKeyPlaybackQuickReplyMode;
+        // 朋友作品文案下方的「私信 xxx」面板（朋友页精简）。
+        if ([identifier isEqualToString:@"like_im"]) return DKKeyFriendFastReplyMode;
+        return nil;
     }
     return nil;
+}
+
+BOOL DKCleanIsAnchorRow(UIView *row) {
+    return DKCleanIsKind(DKCleanRowElement(row), @"AWEPlayInteractionAnchorElement");
 }
 
 BOOL DKCleanIsTagsElement(id element) {
@@ -159,6 +182,9 @@ static NSString *DKCleanTagComponentKey(id component) {
     if (DKCleanIsKind(component, @"AWECoCreatorTagComponent")) return DKKeyPlaybackCoCreatorMode;
     if (DKCleanIsKind(component, @"AWESlidesTagComponent")
         || DKCleanIsKind(component, @"AWERichAwemeTagComponent")) return DKKeyPlaybackSlidesTagMode;
+    if (DKCleanIsKind(component, @"AWEArticleMarkComponent")) return DKKeyPlaybackArticleTagMode;
+    // 日常作品昵称右侧的「日常」标签（朋友页精简）。
+    if (DKCleanIsKind(component, @"AWENewStoryTagComponent")) return DKKeyFriendStoryTagMode;
     return nil;
 }
 

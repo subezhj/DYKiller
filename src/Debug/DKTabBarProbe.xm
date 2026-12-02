@@ -1,34 +1,43 @@
-//
-//  DKTabBarProbe.xm
-//  DYKiller
-//
-//  底栏探针：只读采集玻璃底栏、抖音自绘底栏与首页 feed 的运行时状态，随调试导出写入
-//  probe/tabbar.txt。不改变任何状态。功能定型后整文件删除。
-//
+// DKTabBarProbe.xm — 底栏探针：只读采集底栏与 feed 运行时状态并生成报告文本。
 
 #import "DKContentFilter.h"
+#import "DKDoubleColumnFeed.h"
 #import "DKDoubleTapComment.h"
 #import "DKMediaSaveDiagnostics.h"
 #import "DKTabBarProbe.h"
 #import "DKPlusIcon.h"
 #import "DKTabBarAppearance.h"
 #import "DKInteractionAppearance.h"
+#import "DKInteractionIcons.h"
 #import "DKInfoAppearance.h"
+#import "DKPublishInfo.h"
+#import "DKDanmakuColor.h"
 #import "DKPlaybackClean.h"
+#import "DKMessageClean.h"
+#import "DKFriendClean.h"
+#import "DKProfileClean.h"
+#import "DKLongPressMenu.h"
 #import "DKProgressAlwaysVisible.h"
+#import "DKProgressOffset.h"
+#import "DKProgressPlayedOnly.h"
 #import "DKProgressTime.h"
 #import "DKAdjustRange.h"
 #import "DKTabBarBackdrop.h"
+#import "DKTabBarPageImmersion.h"
 #import "DKTopBarAlpha.h"
+#import "DKTopBarGlass.h"
+#import "DKUnreadBadge.h"
 #import "DKTabBarRemoval.h"
 #import "DouyinHeaders.h"
 #import "DKCommentGlass.h"
 #import "DKCommentHeaderClean.h"
 #import "DKGlassFlexView.h"
 #import "DKGlassTabBar.h"
+#import "DKGlassPadElements.h"
 #import "DKKeys.h"
 #import "DKShareSelectionHooks.h"
 #import "DKUtils.h"
+#import "DKFeedCardFit.h"
 #import "DKVideoFeedTable.h"
 #import "DKVideoFullscreen.h"
 #import "DKDebugCapture.h"
@@ -171,8 +180,9 @@ static void DKProbeAppendGlassBar(NSMutableString *out, UITabBarController *cont
     // 不写它，读回恒为 0，无论装的是哪一档都会显示 Regular。
     UIVisualEffect *barEffect = bar.standardAppearance.backgroundEffect;
     [out appendFormat:@"  standardAppearance.backgroundEffect   = %@\n", barEffect ?: (id)@"(nil)"];
-    [out appendFormat:@"  scrollEdgeAppearance.backgroundEffect = %@\n",
-     bar.scrollEdgeAppearance.backgroundEffect ?: (id)@"(nil)"];
+    id scrollEdgeEffect = nil;
+    if (@available(iOS 15.0, *)) scrollEdgeEffect = bar.scrollEdgeAppearance.backgroundEffect;
+    [out appendFormat:@"  scrollEdgeAppearance.backgroundEffect = %@\n", scrollEdgeEffect ?: (id)@"(nil)"];
     [out appendFormat:@"  backgroundEffect.tintColor            = %@\n",
      DKProbeColorDesc(DKProbeValue(barEffect, @"tintColor"))];
     // 标题走的是 image 槽（模板图），title 恒为空，认人靠 accessibilityLabel。
@@ -206,20 +216,20 @@ static void DKProbeAppendGlassBar(NSMutableString *out, UITabBarController *cont
      DKProbeStyleName(bar.overrideUserInterfaceStyle)];
 
     // 文字居中的判据：标题图的 frame 应在按钮内纵向居中（按钮 54 高时 y≈(54−图高)/2）。
-    UIView *platter = DKProbeFindSubview(bar, @"_UITabBarItemPlatterView");
+    UIView *platter = DKGlassPlatterCurrent();
     [out appendFormat:@"  platter            = %@  frame=%@\n",
      DKProbeDesc(platter), platter ? NSStringFromCGRect(platter.frame) : @"-"];
-    // 胶囊清透与否只看这一行：appearance.backgroundEffect 是旧 API，悬浮 provider 不读，
+    // 胶囊清透与否只看这一行：appearance.backgroundEffect 是公有外观 API，悬浮 provider 不读，
     // 真正渲染胶囊的是 platter 自己的 glassEffect。
     [out appendFormat:@"  platter 玻璃       = %@\n", DKGlassPlatterGlassStatus()];
     // 胶囊宽度与整组居中的读数：目标与实测应一致，内缩应为「实测」。
     [out appendFormat:@"  胶囊几何           = %@\n", DKGlassGeometryStatus()];
+    [out appendFormat:@"  iPad 两侧按钮      = %@\n", DKGlassPadElementsStatus()];
     // 内容取色的唯一读数：极性判定、写下去的两个色、判定依据。
     [out appendFormat:@"  内容取色           = %@\n", DKGlassInkStatus()];
     // 悬浮底栏把每个 tab 画两遍：SelectedContentView 那份是选中样子（只在透镜内可见），
-    // ContentView 那份是未选中样子。「显示的是」这一列是浓度差有没有生效的判据——
-    // 两份必须分别取到选中图与未选中图。不打 tintColor：标题图走 AlwaysOriginal，
-    // 那个值不参与绘制（未选中副本上它是 trait 推出来的，读了只会误导）。
+    // ContentView 那份是未选中样子；两份必须分别取到选中图与未选中图，「显示的是」这一列就是浓度差的判据。
+    // 不打 tintColor：标题图走 AlwaysOriginal，那个值不参与绘制，读了只会误导。
     for (UIView *button in DKProbeFindSubviews(platter, @"_UITabButton")) {
         UIView *image = DKProbeFindSubview(button, @"ImageView");
         UIView *label = DKProbeFindSubview(button, @"Label");
@@ -239,7 +249,7 @@ static void DKProbeAppendGlassBar(NSMutableString *out, UITabBarController *cont
 }
 
 // 拍摄圆键。effect 应为 UIGlassEffect 且 interactive=YES。
-// 不访问 contentView：该属性会懒创建内部视图，导出路径曾因此在后台线程踩雷。
+// 不访问 contentView：该属性会懒创建内部视图，导出路径在后台线程访问会踩雷。
 static void DKProbeAppendPlusKey(NSMutableString *out) {
     UIVisualEffectView *key = DKGlassPlusKeyCurrent();
     [out appendFormat:@"拍摄圆键             = %@\n", DKProbeDesc(key)];
@@ -270,9 +280,9 @@ static void DKProbeAppendPlusKey(NSMutableString *out) {
     }
 }
 
-// 所有活动窗口。浮层窗口盖在主窗口之上，而探针其余各节与导出的 view-tree 都只看主窗口——
-// beta12「播放时进全屏评论区，评论内容全没了」就败在这个盲区：抖音的内嵌画中画
-// AWEDPlayerPiPWindow（windowLevel 2000）被钉位撑成全屏盖住了评论区，主窗口那边一切正常。
+// 所有活动窗口。浮层窗口盖在主窗口之上，是主窗口采样的盲区：
+// 抖音的内嵌画中画 AWEDPlayerPiPWindow（windowLevel 2000）被钉位撑成全屏时会盖住评论区，
+// 而主窗口那边一切正常，所以必须把全部活动窗口列出来。
 static void DKProbeAppendWindows(NSMutableString *out) {
     Class playerCls = NSClassFromString(@"AWEDPlayerViewController_Merge");
 
@@ -312,11 +322,8 @@ static void DKProbeAppendWindows(NSMutableString *out) {
 }
 
 // 面板底色 = 槽位子树里**广度优先**第一个「满幅 + 不透明」的底色，**隐藏的也算**：抖音把它写在
-// 头部关闭栏 / 时间提示栏那两块常年 alpha=0 的底板上，24 份导出（含未热更的）全都有，
-// 是跨版本最稳的取色点。必须广度优先——深度优先会先撞进列表，取到里面那块与面板无关的满幅垫层。
-//
-// 这段判据只服务诊断：功能侧靠 AB 网关在源头关掉不透明绘制，不需要认底色。留在这里是为了
-// 抖音改了网关方法名时，「残留面板底色」能立刻从 0 变成正数。
+// 头部关闭栏 / 时间提示栏那两块常年 alpha=0 的底板上，是该面板最稳的取色点；必须广度优先，
+// 深度优先会先撞进列表，取到里面那块与面板无关的满幅垫层。此判据只服务诊断，功能侧靠 AB 网关在源头关掉不透明绘制。
 static UIColor *DKProbePanelBaseColor(UIView *slot) {
     NSMutableArray<UIView *> *level = [NSMutableArray arrayWithObject:slot];
     CGFloat width = CGRectGetWidth(slot.bounds);
@@ -338,10 +345,9 @@ static UIColor *DKProbePanelBaseColor(UIView *slot) {
     return nil;
 }
 
-// 槽位子树里还剩多少块面板底色会盖住玻璃。热更新的不透明绘制把它刷进列表容器和每一个 UIKit
-// 文字视图，网关拦住了这里就是 0——这一行是「文字带底色块 / 整块面板变色」的唯一判据。
-// 只数等于面板底色的：徽章、tab 下划线这些自带彩色的不透明底本来就该留着。
-// 面板底色没认出来（base 为 nil）时退化成数全部可见的不透明底色，好分辨是哪一种失败。
+// 槽位子树里还剩多少块面板底色会盖住玻璃，是「文字带底色块 / 整块面板变色」的唯一判据：
+// 网关拦住时这里是 0。只数等于面板底色的（徽章、tab 下划线这类自带彩色底本就该留着），
+// 面板底色没认出来时退化成数全部可见的不透明底色，好分辨是哪一种失败。
 static BOOL DKProbeColorMatches(UIColor *color, UIColor *base) {
     CGFloat r1 = 0.0, g1 = 0.0, b1 = 0.0, a1 = 0.0, r2 = 0.0, g2 = 0.0, b2 = 0.0, a2 = 0.0;
     if (![color getRed:&r1 green:&g1 blue:&b1 alpha:&a1]) return NO;
@@ -362,10 +368,9 @@ static void DKProbeCollectCovers(UIView *view, UIColor *base, NSMutableArray<UIV
     }
 }
 
-// 输入区里还剩几块「满幅不透明底」。艾特面板、表情面板及其 tab 条的白底都该被实现层清掉，
-// 这里独立数一遍：>0 就是漏了哪一类，直接把类名和 frame 打出来。
-// 与实现层不同，这里**不跳过** UIControl / UILabel / UIImageView——满幅不透明的控件同样会
-// 在玻璃上糊出一块，漏进来要看得见。
+// 输入区里还剩几块「满幅不透明底」：艾特面板、表情面板及其 tab 条的白底都该被实现层清掉，
+// 这里独立数一遍，>0 就是漏了哪一类。与实现层不同，这里不跳过 UIControl / UILabel / UIImageView，
+// 满幅不透明的控件同样会在玻璃上糊出一块，漏进来要看得见。
 static void DKProbeCollectFullWidthCovers(UIView *view, UIView *root, NSUInteger depth,
                                           NSMutableArray<UIView *> *out) {
     if (depth > 8) return;
@@ -383,9 +388,8 @@ static void DKProbeCollectFullWidthCovers(UIView *view, UIView *root, NSUInteger
     }
 }
 
-// 折叠提示条：抖音拿它那块不透明底盖住旧的时间 / 回复 label。实现层清底色的同时要替抖音把被
-// 罩住的兄弟藏起来，两件事必须同进同出——这一行独立数三个量，任何一边落单都能立刻看出来：
-// 「亮着的折叠条」「其中底色还不透明的」「被我们藏起来的兄弟」。
+// 折叠提示条：抖音拿它那块不透明底盖住旧的时间 / 回复 label。实现层清底色与替抖音藏起被罩住的
+// 兄弟必须同进同出，这一行独立数三个量：亮着的折叠条、其中底色还不透明的、被我们藏起来的兄弟。
 // 底色还不透明 > 0 → 玻璃上有白板；亮着的条数 > 0 而被藏兄弟 = 0 → 两层文字会叠在一起。
 static void DKProbeCollectFoldRows(UIView *view, Class foldClass, NSUInteger depth,
                                    NSMutableArray<UIView *> *out) {
@@ -405,29 +409,34 @@ static BOOL DKProbeChainVisible(UIView *view) {
     return view != nil;
 }
 
-// 小表情栏靠「透出输入栏那块玻璃」取得同档观感，自己不挂玻璃。两条读数各答一个问题：
-// 底色清了没有（清不掉就是一条黑杠），以及输入栏玻璃在不在它背后（不在就是一条原始视频）。
-// 它在另一个窗口里，两个窗口都是满屏同原点，各自的窗口坐标可以直接比。
-static void DKProbeAppendCommentEmoticonBar(NSMutableString *out, UIView *backdropGlass) {
-    UIView *panel = DKCommentGlassCurrentEmoticonPanel();
-    if (!panel || !panel.window) {
-        [out appendString:@"小表情栏             = (不在屏)\n"];
+// 输入区小控件栏（小表情栏 / 零评论的发布引导栏）靠「透出输入栏那块玻璃」取得同档观感，
+// 自己不挂玻璃。两条读数各答一个问题：底色清了没有（清不掉就是一条黑杠），以及输入栏玻璃
+// 在不在它背后（不在就是一条原始视频）。它们都在另一个窗口里，两个窗口满屏同原点，坐标可比。
+static void DKProbeAppendCommentEmoticonBars(NSMutableString *out, UIView *backdropGlass) {
+    NSMutableArray<UIView *> *live = [NSMutableArray array];
+    for (UIView *bar in DKCommentGlassCurrentEmoticonBars()) {
+        if (bar.window) [live addObject:bar];
+    }
+    if (live.count == 0) {
+        [out appendString:@"输入区小控件栏       = (不在屏)\n"];
         return;
     }
 
-    CGRect panelRect = [panel convertRect:panel.bounds toView:nil];
-    [out appendFormat:@"小表情栏             = %@  窗口矩形=%@  窗口=%@\n",
-     DKProbeDesc(panel), NSStringFromCGRect(panelRect), NSStringFromClass(panel.window.class)];
-    [out appendFormat:@"  底色               = %@\n", DKProbeColorDesc(panel.backgroundColor)];
-
-    if (!backdropGlass.window || !DKProbeChainVisible(backdropGlass)) {
-        [out appendString:@"  背后是输入栏玻璃   = 否（输入栏没有可见玻璃）\n"];
-        return;
+    [out appendFormat:@"输入区小控件栏       = %lu 块\n", (unsigned long)live.count];
+    for (UIView *bar in live) {
+        CGRect barRect = [bar convertRect:bar.bounds toView:nil];
+        [out appendFormat:@"  %@  窗口矩形=%@  窗口=%@  底色=%@\n",
+         DKProbeDesc(bar), NSStringFromCGRect(barRect), NSStringFromClass(bar.window.class),
+         DKProbeColorDesc(bar.backgroundColor)];
+        if (!backdropGlass.window || !DKProbeChainVisible(backdropGlass)) {
+            [out appendString:@"    背后是输入栏玻璃 = 否（输入栏没有可见玻璃）\n"];
+            continue;
+        }
+        CGRect glassRect = [backdropGlass convertRect:backdropGlass.bounds toView:nil];
+        [out appendFormat:@"    背后是输入栏玻璃 = %@  玻璃窗口矩形=%@\n",
+         CGRectContainsRect(CGRectInset(glassRect, -0.5, -0.5), barRect) ? @"是" : @"否",
+         NSStringFromCGRect(glassRect)];
     }
-    CGRect glassRect = [backdropGlass convertRect:backdropGlass.bounds toView:nil];
-    [out appendFormat:@"  背后是输入栏玻璃   = %@  玻璃窗口矩形=%@\n",
-     CGRectContainsRect(CGRectInset(glassRect, -0.5, -0.5), panelRect) ? @"是" : @"否",
-     NSStringFromCGRect(glassRect)];
 }
 
 // 评论面板玻璃：验收配置目标、公开属性、flex 交互、场景 trait 与有效圆角。
@@ -604,7 +613,7 @@ static void DKProbeAppendCommentGlass(NSMutableString *out) {
          CGRectGetMaxY(glass.frame), CGRectGetMinY(cover), CGRectGetHeight(slot.bounds)];
     }
 
-    DKProbeAppendCommentEmoticonBar(out, backdropGlass);
+    DKProbeAppendCommentEmoticonBars(out, backdropGlass);
 
     // 输入框胶囊会在常驻态与回复态之间改变尺寸，探针直接核对玻璃是否仍与槽位等大。
     UIView *field = DKCommentGlassCurrentField();
@@ -845,9 +854,8 @@ static void DKProbeAppendProgressContainer(NSMutableString *out, UIView *root) {
 }
 
 // 评论态顶部黑遮罩：满宽 × 窗口安全区高的不透明黑条，直属 HUD 根视图。
-//
-// 找不到时也要打印一行，并带上当时那把尺子的读数：这条 bug 反复了三个版本，就是因为
-// 「本来就没有遮罩」与「签名没匹配上」在报告里长得一模一样，看不出是哪一种。
+// 找不到时也要打印一行并带上当时那把尺子的读数，否则「本来就没有遮罩」与「签名没匹配上」
+// 在报告里长得一模一样，看不出是哪一种。
 static void DKProbeAppendStatusBarCover(NSMutableString *out, UIView *hudView) {
     CGFloat safeTop = DKHUDStatusBarCoverHeight(hudView);
     for (UIView *view in hudView.subviews) {
@@ -867,10 +875,8 @@ static void DKProbeAppendStatusBarCover(NSMutableString *out, UIView *hudView) {
      safeTop, hudView.safeAreaInsets.top];
 }
 
-// 视频冻结的验收面：播放器容器被抖音缩小时改的是 frame。
-//
-// 「满屏」不能拿父视图 bounds 当尺子：好友聊天页的容器本就该比父视图高一个底栏（钉到 Cell 满高
-// 才能覆盖物理屏幕），拿父视图比会把达标判成不达标。改为直接问功能自己的钉位目标。
+// 视频冻结的验收面：播放器容器被抖音缩小时改的是 frame。「满屏」不能拿父视图 bounds 当尺子——
+// 好友聊天页的容器本就该比父视图高一个底栏，拿父视图比会把达标判成不达标，故直接问功能自己的钉位目标。
 // HUD 根视图单列一行：它被误钉成 Cell 满高时，文案/昵称/点赞栏会整体下移一个底栏高。
 static void DKProbeAppendFrozenMedia(NSMutableString *out) {
     UIWindow *window = DKDebugTargetWindow();
@@ -945,9 +951,8 @@ static void DKProbeAppendFrozenMedia(NSMutableString *out) {
 }
 
 // 图文缩放看容器入口；最终背景还要同时核对整页底色与可见 Cell 的贴底压暗。
-// 内容层类名随实现变（图片 / LivePhoto / 各版新类型），追类名两版都有漏网，报告也不该再按类名找。
-// 「内容满幅？」直接对上首页那条实测的 {0,0,428,926} → {0,47,428,249.32}。
-// 「图文底色」问的是功能自己那把尺子（DKRichBackdropColor）：它为 nil 就是这一页延伸不了背景。
+// 内容层类名随实现变化（图片 / LivePhoto / 后续新增类型），报告不该按类名找，改问功能自己的那把尺子
+// （DKRichBackdropColor）：它为 nil 就是这一页延伸不了背景。
 static void DKProbeAppendRichContent(NSMutableString *out) {
     Class containerCls = NSClassFromString(@"RichContentContainerViewController");
     NSUInteger found = 0;
@@ -1000,8 +1005,8 @@ static void DKProbeAppendRichContent(NSMutableString *out) {
     if (found == 0) [out appendString:@"图文容器         = (本页没有图文)\n"];
 }
 
-// 视频表是「视频不全屏」的第一嫌疑：容器比表更高就说明这张表被底栏压缩过、该撑而没撑。
-// 作用域是基类，首页/朋友页与好友聊天/搜索/其他用户主页的表都在这里，逐张给出撑高结论。
+// 视频表的撑高结论是「视频不全屏」的判据：容器比表更高就说明这张表被底栏压缩过、该撑而没撑。
+// 作用域是基类，首页/朋友页与好友聊天/搜索/其他用户主页的表都在这里，逐张给出结论。
 static void DKProbeAppendFeed(NSMutableString *out) {
     UIWindow *window = DKDebugTargetWindow();
     Class tableCls = DKVideoFeedTableClass();
@@ -1073,6 +1078,7 @@ static void DKProbeAppendFeed(NSMutableString *out) {
     }
     [out appendFormat:@"HUD 钉位命中统计: %@\n", DKVideoFeedTableStats()];
     [out appendFormat:@"详情行高命中统计: %@\n", DKVideoDetailTableStats()];
+    [out appendFormat:@"非视频条目让位统计: %@\n", DKFeedCardStats()];
 }
 
 // 直播预览的 chrome 挂在 4 层容器的高度上，表被撑高后整体下移一个底栏高，靠 transform 抬回。
@@ -1144,6 +1150,7 @@ NSString *DKTabBarProbeReport(void) {
     DKProbeAppendFrozenMedia(out);
 
     [out appendString:@"\n----- 图文 -----\n"];
+    [out appendFormat:@"%@\n", DKRichContentCenterStats()];
     DKProbeAppendRichContent(out);
 
     // 视频表这一节必须在「没找到 UITabBarController 就返回」之前：其他用户主页、搜索页这些
@@ -1160,23 +1167,59 @@ NSString *DKTabBarProbeReport(void) {
     [out appendString:@"\n----- 进度条常显 -----\n"];
     [out appendString:DKProgressAlwaysVisibleStatus()];
 
+    [out appendString:@"\n----- 进度条只显示已播时长 -----\n"];
+    [out appendString:DKProgressPlayedOnlyStatus()];
+
     [out appendString:@"\n----- 显示视频时长 -----\n"];
     [out appendString:DKProgressTimeStatus()];
+
+    [out appendString:@"\n----- 进度条与图片指示器上移 -----\n"];
+    [out appendString:DKProgressOffsetStatus()];
 
     [out appendString:@"\n----- 分享面板输入 -----\n"];
     DKProbeAppendShareInput(out);
 
     [out appendString:@"\n----- 互动按钮外观 -----\n"];
     [out appendString:DKInteractionAppearanceStatus()];
+    [out appendString:@"\n----- 互动按钮更换图标 -----\n"];
+    [out appendFormat:@"%@\n", DKInteractionIconsStatus()];
 
     [out appendString:@"\n----- 昵称文案外观 -----\n"];
     [out appendString:DKInfoAppearanceStatus()];
 
+    [out appendString:@"\n----- 发布时间与地区 -----\n"];
+    [out appendString:DKPublishInfoStatus()];
+
+    [out appendString:@"\n----- 弹幕改色 -----\n"];
+    [out appendString:DKDanmakuColorStatus()];
+
     [out appendString:@"\n----- 播放页精简 -----\n"];
     [out appendString:DKPlaybackCleanStatus()];
 
+    [out appendString:@"\n----- 朋友页精简 -----\n"];
+    [out appendString:DKFriendCleanStatus()];
+
+    [out appendString:@"\n----- 消息页精简 -----\n"];
+    [out appendString:DKMessageCleanStatus()];
+
+    [out appendString:@"\n----- 个人主页精简 -----\n"];
+    [out appendString:DKProfileCleanStatus()];
+
+    [out appendString:@"\n----- 长按菜单 -----\n"];
+    [out appendString:DKLongPressMenuStatus()];
+
     [out appendString:@"\n----- 顶栏透明度 -----\n"];
     [out appendString:DKTopBarAlphaStatus()];
+
+    [out appendString:@"\n----- 顶栏液态玻璃 -----\n"];
+    [out appendString:DKTopBarGlassStatus()];
+
+    [out appendString:@"\n----- 双列作品流 -----\n"];
+    [out appendString:DKDoubleColumnImmersionStatus()];
+    [out appendString:DKDoubleColumnCopilotStatus()];
+
+    [out appendString:@"\n----- 未读红点 -----\n"];
+    [out appendString:DKUnreadBadgeStatus()];
 
     [out appendString:@"\n----- 调整范围 -----\n"];
     [out appendString:DKAdjustRangeStatus()];
@@ -1197,6 +1240,10 @@ NSString *DKTabBarProbeReport(void) {
     // 玻璃底栏关闭时，视频页底栏背景是否让位，以及三个判据输入。
     [out appendString:@"\n----- 底栏背景让位 -----\n"];
     [out appendString:DKTabBarBackdropStatus()];
+
+    // 商城页与个人主页二级分页是否不再为底栏让出底部高度。
+    [out appendString:@"\n----- 底栏页面沉浸 -----\n"];
+    [out appendString:DKTabBarPageImmersionStatus()];
 
     // 外观定制：各项原文、自定义文字与覆盖层状态，判断改字与图标模式是否生效。
     [out appendString:@"\n----- 外观定制 -----\n"];

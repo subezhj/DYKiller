@@ -24,9 +24,22 @@ for path, text in sources.items():
     if re.search(r"\b(?:DKSettingsRegisterItem|DKMakeChoiceWithMessage|DKMakeButton)\s*\(", text):
         errors.append(f"{name}: obsolete settings API")
     registrations.extend(re.findall(r"DKSettingsRegister\((DKKey\w+)", text))
-    if re.search(r"DKSettingsRegister\(key\s*,", text):
+    if re.search(r"DKSettingsRegister\((?:key|row\[0\])\s*,", text):
         registrations.extend(re.findall(r"@\[\s*(DKKey\w+)\s*,", text))
         registrations.extend(re.findall(r"DKRegisterTitle\((DKKey\w+)\s*,", text))
+        registrations.extend(re.findall(r"DKRegisterMenu\([^,]+,\s*(DKKey\w+)\s*,", text))
+    if name.as_posix() == "src/Features/PublishInfo/DKPublishInfoSettings.xm":
+        registrations.extend(re.findall(r"\?\s*(DKKeyPublish\w+)\s*:\s*(DKKeyPublish\w+)", text) and [
+            k for pair in re.findall(r"\?\s*(DKKeyPublish\w+)\s*:\s*(DKKeyPublish\w+)", text) for k in pair
+        ])
+    if name.as_posix() == "src/Features/ContentFilter/DKContentFilterCards.m":
+        registrations.extend(re.findall(r'@"key":\s*(DKKey\w+)', text))
+    if name.as_posix() == "src/Features/Interaction/DKInteractionIconRules.m":
+        registrations.extend(dict.fromkeys(re.findall(r"\b(DKKeyInteraction\w+)\b", text)))
+    if name.as_posix() == "src/Features/PlaybackClean/DKPlaybackCatalog.m":
+        m = re.search(r"DKPlaybackCatalogPageKey\([^)]*\)\s*\{([^}]*)\}", text)
+        if m:
+            registrations.extend(re.findall(r"\b(DKKey\w+)\b", m.group(1)))
     for include in re.findall(r'#(?:import|include) "([^"]+)"', text):
         if not (path.parent / include).is_file() and not any(p.name == include for p in sources):
             errors.append(f"{name}: missing local header {include}")
@@ -68,7 +81,7 @@ for key in re.findall(r"DKRow\((DKKey\w+)\s*,", layout):
     if key not in registrations:
         errors.append(f"Layout row has no registered builder: {key}")
 headers = (root / "src/Headers/DouyinHeaders.h").read_text(encoding="utf-8")
-for name, count in Counter(re.findall(r"@interface\s+(\w+)", headers)).items():
+for name, count in Counter(re.findall(r"@interface\s+(\w+)\s*:", headers)).items():
     if count > 1:
         errors.append(f"Duplicate private interface: {name}")
 

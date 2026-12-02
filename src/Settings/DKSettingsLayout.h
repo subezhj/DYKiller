@@ -1,8 +1,4 @@
-//
-//  DKSettingsLayout.h
-//  设置页结构表：页面、分区、行序、图标与前置关系的唯一来源。
-//  与 docs/settings-preview.html 脚本开头的数据段（MAIN / ICON_OF / REQUIRES / BLOCKED_BY）一一对应。
-//
+// DKSettingsLayout.h — 设置页结构表：分区、行序、图标、前置依赖与阻断关系的唯一来源。
 
 #ifndef DKSettingsLayout_h
 #define DKSettingsLayout_h
@@ -20,6 +16,7 @@
 @property (nonatomic, copy, readonly) NSString *title;
 @property (nonatomic, copy, readonly) NSString *icon;
 @property (nonatomic, copy, readonly) NSString *identifier;   // 入口项 identifier；玻璃守卫按它灰显
+@property (nonatomic, copy, readonly) NSString *note;         // 页面顶部说明，可空
 @property (nonatomic, copy, readonly) NSArray *sections;      // DKSettingsSection
 @end
 
@@ -42,11 +39,13 @@ typedef NS_ENUM(NSInteger, DKSettingsBlockerMatch) {
 };
 
 /// 阻断项：条件成立时目标行灰显，reason 即灰显原因。
+/// shownValue 非空时，条件成立期间该行按此值显示（开关 0 / 1、单选下标），功能按同一条件取有效值；存值不动。
 @interface DKSettingsBlocker : NSObject
 @property (nonatomic, copy, readonly) NSString *key;
 @property (nonatomic, assign, readonly) DKSettingsBlockerMatch match;
 @property (nonatomic, assign, readonly) NSInteger value;
 @property (nonatomic, copy, readonly) NSString *reason;
+@property (nonatomic, strong, readonly) NSNumber *shownValue;
 @end
 
 /// 分区：rows 里可以是 DKSettingsRow、DKSettingsPage、DKSettingsLink。
@@ -75,6 +74,9 @@ NSString *DKSettingsLayoutIcon(NSString *key);
 
 /// 该键的前置项：任一前置项未生效时该行灰显。无前置项返回空数组。
 NSArray<NSString *> *DKSettingsLayoutRequires(NSString *key);
+
+/// 该键的「任一」前置项：全部未生效时该行灰显，任一生效即可。无此类前置项返回空数组。
+NSArray<NSString *> *DKSettingsLayoutRequiresAny(NSString *key);
 
 /// 该键的阻断项，按原因展示顺序排列。任一阻断条件成立时该行灰显。无阻断项返回空数组。
 NSArray<DKSettingsBlocker *> *DKSettingsLayoutBlockers(NSString *key);

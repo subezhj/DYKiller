@@ -1,4 +1,4 @@
-// 双击评论的入口、运行时校验与页面内去重。
+// DKDoubleTapComment.h — 双击评论的入口、运行时校验与页面内去重。
 #ifndef DKDoubleTapComment_h
 #define DKDoubleTapComment_h
 
@@ -30,6 +30,8 @@ void DKDoubleTapCommentDuplicate(void);
 void DKDoubleTapCommentDispatch(DKDoubleTapCommentEntry entry, id source,
                                dispatch_block_t original, BOOL (^handler)(void));
 BOOL DKDoubleTapCommentOpen(UIViewController *owner, id model, dispatch_block_t action);
+// iPad 评论已显示时，返回本页原生关闭动作；其他页面或设备返回 nil。
+dispatch_block_t DKDoubleTapCommentPadCloseAction(UIViewController *owner);
 NSString *DKDoubleTapCommentDiagnostics(void);
 
 #endif

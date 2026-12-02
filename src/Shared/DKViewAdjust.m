@@ -1,15 +1,11 @@
-//
-//  DKViewAdjust.m
-//  DYKiller
-//
-//  可复位的视图调整，供互动按钮、昵称文案、顶栏与底栏等外观功能共用。
-//
+// DKViewAdjust.m — 可复位视图调整的实现：关联对象记录宿主基线与写入值，仅还原自身修改。
 
 #import "DKViewAdjust.h"
 
 #import <math.h>
 #import <objc/runtime.h>
 
+static char kDKAdjustBackgroundKey;
 static char kDKAdjustBaseAlphaKey;
 static char kDKAdjustAppliedAlphaKey;
 static char kDKAdjustBaseTransformKey;
@@ -45,6 +41,13 @@ void DKAdjustAlpha(UIView *view, CGFloat factor) {
     if (fabs(current - target) >= 0.005) view.alpha = target;
     objc_setAssociatedObject(view, &kDKAdjustBaseAlphaKey, @(original), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, &kDKAdjustAppliedAlphaKey, @(target), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+CGRect DKAdjustLayoutFrame(UIView *view) {
+    CALayer *layer = view.layer;
+    CGSize size = layer.bounds.size;
+    return CGRectMake(layer.position.x - layer.anchorPoint.x * size.width,
+                      layer.position.y - layer.anchorPoint.y * size.height, size.width, size.height);
 }
 
 void DKAdjustTransform(UIView *view, CGAffineTransform delta) {
@@ -102,6 +105,26 @@ CGFloat DKAdjustFadeFactor(UIView *view) {
     CALayer *mask = objc_getAssociatedObject(view, &kDKAdjustFadeMaskKey);
     if (!mask || view.layer.mask != mask) return 1.0;
     return CGColorGetAlpha(mask.backgroundColor);
+}
+
+void DKAdjustClearBackground(UIView *view, BOOL clear) {
+    if (!view) return;
+    id original = objc_getAssociatedObject(view, &kDKAdjustBackgroundKey);
+    BOOL isClear = [view.backgroundColor isEqual:UIColor.clearColor];
+    if (clear) {
+        if (!original || !isClear) {
+            objc_setAssociatedObject(view, &kDKAdjustBackgroundKey,
+                view.backgroundColor ?: NSNull.null, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (!isClear) view.backgroundColor = UIColor.clearColor;
+    } else if (original) {
+        if (isClear) view.backgroundColor = original == NSNull.null ? nil : original;
+        objc_setAssociatedObject(view, &kDKAdjustBackgroundKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+BOOL DKAdjustBackgroundCleared(UIView *view) {
+    return objc_getAssociatedObject(view, &kDKAdjustBackgroundKey) != nil;
 }
 
 void DKAdjustStackRows(UIStackView *stack, DKStackEdge edge,

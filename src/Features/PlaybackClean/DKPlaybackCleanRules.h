@@ -1,9 +1,4 @@
-//
-//  DKPlaybackCleanRules.h
-//  DYKiller
-//
-//  播放页精简的元素识别：元素栈的行、昵称右侧标签与标签元素子视图 → 设置键。只做判定，不改任何视图。
-//
+// DKPlaybackCleanRules.h — 播放页精简的元素识别（只读判定，不改视图）：元素行、昵称右侧标签与标签子视图 → 设置键。
 
 #ifndef DKPlaybackCleanRules_h
 #define DKPlaybackCleanRules_h
@@ -22,6 +17,15 @@ UIView *DKCleanRowForView(UIView *view);
 
 /// 整行由一个设置项管理时返回该设置键，否则返回 nil。
 NSString *DKCleanKeyForRow(UIView *row);
+
+/// 是否属于当前播放交互控制器的原生底部栏目栈，包含未登记的业务元素。
+BOOL DKCleanIsBottomRow(UIView *row);
+
+/// 是否锚点行（游戏标签、汽水音乐、付费内容等，按锚点业务号区分；含没有单独设置项的业务号）。
+BOOL DKCleanIsAnchorRow(UIView *row);
+
+/// 锚点行的业务号（templateAnchorInfo.name），供诊断使用；取不到返回 nil。
+NSString *DKCleanAnchorName(UIView *row);
 
 /// 元素是否为标签元素（其他用户推荐、好友推荐、好友分享所在的行）。
 BOOL DKCleanIsTagsElement(id element);

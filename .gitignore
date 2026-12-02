@@ -12,5 +12,7 @@ FLEX_repo/
 DEBUG_ANALYSIS_GUIDE.md
 analyze_debug_zip.py
 .agents/
+docs/agents/
 TODO.md
 .claude
+.archify

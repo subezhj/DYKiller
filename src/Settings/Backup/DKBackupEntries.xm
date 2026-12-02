@@ -1,6 +1,4 @@
-//
-//  DKBackupEntries.xm
-//
+// DKBackupEntries.xm — 按布局顺序收集可备份设置项，并汇总备份诊断信息。
 
 #import "DKBackupEntries.h"
 #import "DKBackupModel.h"
@@ -13,11 +11,14 @@ static NSString *const kDKUnplacedGroup = @"未归类";
 
 static NSDictionary *gDKLastOperation = nil;
 
-// 同一节里的值键必须唯一：Bool 与 Integer 同在 settings，IDSet 在 sets，Image 在 files。
+// 同一备份节内值键必须唯一（settings / sets / files 各自独立）。
 static NSString *DKValueSlot(DKSettingsValue *value) {
     switch (value.kind) {
         case DKSettingsValueKindBool:
         case DKSettingsValueKindInteger:
+        case DKSettingsValueKindIntegerMap:
+        case DKSettingsValueKindStringMap:
+        case DKSettingsValueKindColor:
         case DKSettingsValueKindString: return [@"settings/" stringByAppendingString:value.key];
         case DKSettingsValueKindIDSet: return [@"sets/" stringByAppendingString:value.key];
         case DKSettingsValueKindImage: return [@"files/" stringByAppendingString:value.key];

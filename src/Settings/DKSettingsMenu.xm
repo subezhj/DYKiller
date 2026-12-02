@@ -1,15 +1,20 @@
-//
-//  DKSettingsMenu.xm
-//  在「抖音设置」主页插入 DYKiller 入口，并按 DKSettingsLayout 建出各级设置页。
-//  页面统一走 DKMakeSettingsPage：卡片样式、viewModel 挂在关联对象上、出现时接管弹窗宿主并重算联动锁。
-//
+// DKSettingsMenu.xm — 在抖音设置主页注入 DYKiller 入口，并按布局表构建各级设置页。
 
 #import "DKSettingsInternal.h"
 #import "DKSettingsLayout.h"
 #import "DKKeys.h"
+#import "DKSearchOverlay.h"
+#import "DKSearchReveal.h"
 #import <objc/runtime.h>
 
 static char kDKViewModelKey;   // 手动创建的设置页把 viewModel 挂在这，有值即 DYKiller 页面
+static char kDKPageNoteKey;    // 页面顶部说明文字
+static char kDKPageNoteViewKey; // 承载顶部说明的表头视图
+
+// 顶部说明的排版：左右缩进与抖音分区页脚文字一致（卡片外边距 16 + 文字缩进 16）。
+static const CGFloat kDKNoteInset = 32.0;
+static const CGFloat kDKNoteTop = 12.0;
+static const CGFloat kDKNoteBottom = 4.0;
 
 static NSString *const kDKUnplacedHeader = @"未归类";
 static NSString *const kDKEmptyPlaceholder = @"暂无设置项";
@@ -65,7 +70,7 @@ static AWESettingsViewModel *DKPageViewModel(UIViewController *page) {
     return page ? objc_getAssociatedObject(page, &kDKViewModelKey) : nil;
 }
 
-static UITableView *DKPageTableView(UIViewController *page) {
+UITableView *DKSettingsPageTableView(UIViewController *page) {
     if (![page respondsToSelector:@selector(tableView)]) return nil;
     UITableView *table = ((AWESettingBaseViewController *)page).tableView;
     return [table isKindOfClass:UITableView.class] ? table : nil;
@@ -80,10 +85,21 @@ AWESettingItemModel *DKSettingsFindItem(UIViewController *page, NSString *identi
     return nil;
 }
 
+void DKSettingsEnumerateItems(UIViewController *page, void (^block)(AWESettingItemModel *item)) {
+    if (!block) return;
+    for (AWESettingSectionModel *section in DKPageViewModel(page).sectionDataArray) {
+        for (AWESettingItemModel *item in section.itemArray) block(item);
+    }
+}
+
 void DKSettingsReloadCurrentPage(void) {
     UIViewController *page = gSettingsPresenter;
     DKSettingsApplyLocks(DKPageViewModel(page).sectionDataArray);
-    [DKPageTableView(page) reloadData];
+    [DKSettingsPageTableView(page) reloadData];
+}
+
+NSArray *DKSettingsPageSections(UIViewController *page) {
+    return DKPageViewModel(page).sectionDataArray;
 }
 
 void DKSettingsValuesChanged(void) {
@@ -91,7 +107,7 @@ void DKSettingsValuesChanged(void) {
     NSArray<AWESettingItemModel *> *changed = DKSettingsApplyLocks(DKPageViewModel(page).sectionDataArray);
     for (AWESettingItemModel *item in changed) {
         if ([item respondsToSelector:@selector(refreshCell)]) [item refreshCell];
-        else { [DKPageTableView(page) reloadData]; break; }
+        else { [DKSettingsPageTableView(page) reloadData]; break; }
     }
 }
 
@@ -120,7 +136,7 @@ static void DKSetNavigationTitle(UIViewController *page, NSString *title) {
 }
 
 static void DKShowEmptyPlaceholder(UIViewController *page) {
-    UITableView *table = DKPageTableView(page);
+    UITableView *table = DKSettingsPageTableView(page);
     if (!table) return;
     UILabel *label = [[UILabel alloc] init];
     label.text = kDKEmptyPlaceholder;
@@ -150,6 +166,47 @@ static AWESettingBaseViewController *DKMakeSettingsPage(NSString *title, NSArray
     return page;
 }
 
+// 顶部说明文字：字体与颜色取抖音分区页脚的说明文字，取不到时用 13pt 次要文字色；行数不限。
+static UILabel *DKMakeNoteLabel(NSString *note) {
+    UILabel *label = [[UILabel alloc] init];
+    label.numberOfLines = 0;
+    label.font = [UIFont systemFontOfSize:13.0];
+    label.textColor = UIColor.secondaryLabelColor;
+    Class footerClass = NSClassFromString(@"AWESettingsTableSectionFooterView");
+    if ([footerClass instancesRespondToSelector:@selector(footerNoticeLabel)]) {
+        AWESettingsTableSectionFooterView *footer = [[footerClass alloc] initWithReuseIdentifier:nil];
+        UILabel *sample = footer.footerNoticeLabel;
+        if ([sample isKindOfClass:UILabel.class]) {
+            if (sample.font) label.font = sample.font;
+            if (sample.textColor) label.textColor = sample.textColor;
+        }
+    }
+    label.text = note;
+    return label;
+}
+
+// 顶部说明放在表头视图里，按表格宽度算出完整高度；宽度或高度变了才重设表头。
+static void DKLayoutPageNote(UIViewController *page) {
+    NSString *note = objc_getAssociatedObject(page, &kDKPageNoteKey);
+    UITableView *table = note.length ? DKSettingsPageTableView(page) : nil;
+    CGFloat width = CGRectGetWidth(table.bounds);
+    if (!table || width <= kDKNoteInset * 2.0) return;
+    UIView *header = objc_getAssociatedObject(page, &kDKPageNoteViewKey);
+    if (!header) {
+        header = [[UIView alloc] initWithFrame:CGRectZero];
+        [header addSubview:DKMakeNoteLabel(note)];
+        objc_setAssociatedObject(page, &kDKPageNoteViewKey, header, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UILabel *label = header.subviews.firstObject;
+    CGFloat textWidth = width - kDKNoteInset * 2.0;
+    CGFloat textHeight = ceil([label sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)].height);
+    CGRect frame = CGRectMake(0.0, 0.0, width, kDKNoteTop + textHeight + kDKNoteBottom);
+    if (table.tableHeaderView == header && CGRectEqualToRect(header.frame, frame)) return;
+    label.frame = CGRectMake(kDKNoteInset, kDKNoteTop, textWidth, textHeight);
+    header.frame = frame;
+    table.tableHeaderView = header;
+}
+
 static void DKPushPage(UIViewController *presenter, AWESettingBaseViewController *page) {
     UINavigationController *nav = presenter.navigationController;
     if (nav && page) [nav pushViewController:page animated:YES];
@@ -175,7 +232,10 @@ static AWESettingItemModel *DKMakePageEntry(DKSettingsPage *spec) {
     item.cellTappedBlock = ^{
         UIViewController *presenter = DKSettingsCurrentPage();
         if (!presenter || !weakItem.isEnable) return;
-        DKPushPage(presenter, DKMakeSettingsPage(spec.title, DKBuildSections(spec.sections)));
+        AWESettingBaseViewController *page = DKSettingsBuildPage(spec);
+        NSArray<NSString *> *parentPath = DKSearchPagePath(presenter);
+        if (parentPath) DKSearchSetPagePath(page, [parentPath arrayByAddingObject:spec.identifier]);
+        DKPushPage(presenter, page);
     };
     return item;
 }
@@ -219,6 +279,13 @@ static NSArray<AWESettingSectionModel *> *DKBuildSections(NSArray<DKSettingsSect
     return sections;
 }
 
+AWESettingBaseViewController *DKSettingsBuildPage(DKSettingsPage *spec) {
+    if (!spec) return nil;
+    AWESettingBaseViewController *page = DKMakeSettingsPage(spec.title, DKBuildSections(spec.sections));
+    if (spec.note.length) objc_setAssociatedObject(page, &kDKPageNoteKey, spec.note, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return page;
+}
+
 // 已登记却没写进布局表的键，放进一级页末尾，提醒补布局表。
 static AWESettingSectionModel *DKBuildUnplacedSection(void) {
     NSSet<NSString *> *placed = DKSettingsLayoutKeys();
@@ -234,23 +301,42 @@ static AWESettingSectionModel *DKBuildUnplacedSection(void) {
     return items.count ? DKSettingsMakeSection(kDKUnplacedHeader, nil, items) : nil;
 }
 
-static void DKShowSettings(UIViewController *rootVC) {
-    if (!rootVC) return;
+static AWESettingBaseViewController *DKMakeMainPage(void) {
     NSMutableArray *sections = [DKBuildSections(DKSettingsLayoutMain()) mutableCopy];
     AWESettingSectionModel *unplaced = DKBuildUnplacedSection();
     if (unplaced) [sections addObject:unplaced];
 
     AWESettingBaseViewController *page = DKMakeSettingsPage(@"DYKiller", sections);
+    DKSearchSetPagePath(page, @[]);
     gSettingsPresenter = page;
-    DKPushPage(rootVC, page);
+    return page;
+}
+
+static void DKShowSettings(UIViewController *rootVC) {
+    if (!rootVC) return;
+    DKPushPage(rootVC, DKMakeMainPage());
+}
+
+void DKSettingsOpenMain(UIViewController *presenter) {
+    if (!presenter.navigationController) return;
+    AWESettingBaseViewController *page = DKMakeMainPage();
+    page.hidesBottomBarWhenPushed = YES;
+    DKPushPage(presenter, page);
 }
 
 void DKSettingsPushSections(UIViewController *presenter, NSString *title, NSArray<AWESettingSectionModel *> *sections) {
+    DKSettingsPushNotedSections(presenter, title, nil, sections);
+}
+
+void DKSettingsPushNotedSections(UIViewController *presenter, NSString *title, NSString *note,
+                                 NSArray<AWESettingSectionModel *> *sections) {
     if (!presenter.navigationController || sections.count == 0) return;
     for (AWESettingSectionModel *section in sections) {
         for (AWESettingItemModel *item in section.itemArray) DKSettingsPrepareItem(item, nil);
     }
-    DKPushPage(presenter, DKMakeSettingsPage(title, sections));
+    AWESettingBaseViewController *page = DKMakeSettingsPage(title, sections);
+    if (note.length) objc_setAssociatedObject(page, &kDKPageNoteKey, [note copy], OBJC_ASSOCIATION_COPY_NONATOMIC);
+    DKPushPage(presenter, page);
 }
 
 void DKSettingsPushPage(UIViewController *presenter, NSString *title, NSString *sectionHeader,
@@ -272,7 +358,7 @@ static AWESettingItemModel *DKOwnItemAtIndexPath(AWESettingBaseViewController *p
 
 %hook AWESettingBaseViewController
 
-// 手动创建的设置页 viewModel 为 nil 时，回落到我们挂载的关联对象
+// 手动创建的设置页 viewModel 为 nil 时，回落到我们挂载的关联对象。
 - (AWESettingBaseViewModel *)viewModel {
     AWESettingBaseViewModel *orig = %orig;
     if (!orig) return objc_getAssociatedObject(self, &kDKViewModelKey);
@@ -285,6 +371,25 @@ static AWESettingItemModel *DKOwnItemAtIndexPath(AWESettingBaseViewController *p
     if (!DKPageViewModel(self)) return;
     gSettingsPresenter = self;
     DKSettingsReloadCurrentPage();
+    DKSearchAttach(self);
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    %orig;
+    if (!DKPageViewModel(self)) return;
+    DKSearchDetach(self);
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    if (!DKPageViewModel(self)) return;
+    DKSearchConsumePendingReveal(self);
+}
+
+- (void)viewDidLayoutSubviews {
+    %orig;
+    DKLayoutPageNote(self);
+    DKSearchUpdateInsets(self);
 }
 
 // 抖音点行时直接调 cellTappedBlock，不看 isEnable；灰显项在这里拦下。

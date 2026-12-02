@@ -1,4 +1,4 @@
-// 原生双击入口接入评论操作，按当前页面去重并记录诊断。
+// DKDoubleTapComment.xm — 原生双击入口接入评论操作，按当前页面去重并记录诊断。
 #import "DKDoubleTapComment.h"
 #import "DouyinHeaders.h"
 #import "DKKeys.h"
@@ -142,9 +142,14 @@ static BOOL DKTapCommentActive(UIViewController *owner) {
 BOOL DKDoubleTapCommentOpen(UIViewController *owner, id model, dispatch_block_t action) {
     if (!NSThread.isMainThread || !DKPrefBool(DKKeyDoubleTapOpenComment)) return NO;
     if (!owner || !model || !action) { DKDoubleTapCommentMissing(); return NO; }
-    if (DKTapCommentActive(owner) || objc_getAssociatedObject(owner, &kDKTapPendingKey)) {
+    if (objc_getAssociatedObject(owner, &kDKTapPendingKey)) {
         gDKTapDuplicates++;
         return YES;
+    }
+    if (DKTapCommentActive(owner)) {
+        dispatch_block_t close = DKDoubleTapCommentPadCloseAction(owner);
+        if (!close) { gDKTapDuplicates++; return YES; }
+        action = close;
     }
     if (!DKTapPageVisible(owner)) { gDKTapInactive++; return YES; }
 
@@ -215,10 +220,8 @@ static BOOL DKTapFeedComment(AWEPlayInteractionViewController *controller, id pl
         DKDoubleTapCommentStale();
         return YES;
     }
-    id video = DKDoubleTapCommentObject(controller, @selector(videoDelegate));
-    if (DKDoubleTapCommentBool(controller, @selector(pureMode))
-        || DKDoubleTapCommentBool(player, @selector(hasInlandscape))
-        || DKDoubleTapCommentBool(video, @selector(hasInlandscape))) return NO;
+    // 清屏透传原双击。横屏页的双击由横屏页自己的交互处理，不经过这里。
+    if (DKDoubleTapCommentBool(controller, @selector(pureMode))) return NO;
     id panel = DKDoubleTapCommentObject(controller, @selector(panelDelegate));
     if (!DKDoubleTapCommentMethod(object_getClass(panel), @selector(performCommentAction), "v")) {
         DKDoubleTapCommentMissing();

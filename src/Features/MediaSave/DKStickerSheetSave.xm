@@ -1,4 +1,4 @@
-// 相似表情页（单击评论表情或私信表情消息后出现）：在「分享表情 / 添加表情」按钮行并列「保存表情包」。
+// DKStickerSheetSave.xm — 相似表情页（单击评论表情或私信表情消息后出现）：在原生按钮行并列「保存表情包」。
 #import "DouyinHeaders.h"
 #import "DKKeys.h"
 #import "DKUtils.h"
@@ -107,7 +107,7 @@ static void DKSheetEnsure(AWEIMSimilarEmojiDisplayView *view, id model, id conte
 - (void)dk_saveSticker:(id)sender {
     id model = objc_getAssociatedObject(self, &kDKSheetModelKey);
     DKMediaSaveItem *item = DKSelectStickerItem(DKResolveStickerURLGroups(model));
-    DKMediaSaveRun(item ? @[item] : @[], @"表情页");
+    DKMediaSaveRun(item ? @[item] : @[], @"表情页", DKPromptSceneForResponder(self));
 }
 %end
 %end

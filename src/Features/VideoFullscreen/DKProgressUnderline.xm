@@ -1,24 +1,17 @@
-//
-//  DKProgressUnderline.xm
-//  清除进度条底边压着的那条纯黑细垫层。视频撑满后它会横在视频与底栏之间形成割裂。
-//
-//  由进度条容器的统一布局入口（Progress/DKProgressContainerHooks.xm）在每轮布局后调用：详情页全屏与
-//  首页/朋友页全屏面对的是同一条黑边、同一套识别与还原逻辑，只是作用域来源不同，故合并在此。
-//
+// DKProgressUnderline.xm — 视频全屏开启时遮掉原生进度条底边背景，关闭时恢复原生绘制与显隐；同时提供隐藏视频进度条画面开关。
 
 #import "DKVideoFullscreen.h"
 #import "DouyinHeaders.h"
 #import "DKKeys.h"
 #import "DKSettings.h"
 #import "DKUtils.h"
+#import "DKViewAdjust.h"
 #import <objc/runtime.h>
-#import <math.h>
 
-// 覆盖 @3x 像素对齐与进度条收放时的亚像素漂移。
-static const CGFloat kDKUnderlineTolerance = 0.5;
+static NSHashTable<AWEDProgressStateChangeContainer *> *gDKUnderlineStates;
+static NSHashTable<AWEDProgressFeedContainer *> *gDKUnderlineFeeds;
+static NSHashTable<UIView *> *gDKUnderlineViews;
 
-static char kDKUnderlineColorKey;
-static char kDKUnderlineOpaqueKey;
 static char kDKProgressOpacityKey;
 
 static BOOL DKHideVideoProgressOn(void) {
@@ -55,77 +48,48 @@ static void DKRestoreVideoProgressSlider(UIView *view) {
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static void DKSyncProgressSlidersInView(UIView *root) {
-    Class sliderClass = NSClassFromString(@"AWEFeedProgressSlider");
-    for (UIView *view in root.subviews) {
-        if ([view isKindOfClass:sliderClass]) {
-            DKHideVideoProgressOn() ? DKHideVideoProgressSlider(view)
-                                    : DKRestoreVideoProgressSlider(view);
-        } else {
-            DKSyncProgressSlidersInView(view);
-        }
+void DKProgressUnderlineRefresh(void) {
+    for (AWEDProgressFeedContainer *feed in gDKUnderlineFeeds.allObjects) {
+        [feed progressSliderUnderView];
+    }
+    for (UIView *view in gDKUnderlineViews.allObjects) {
+        DKAdjustFade(view, DKVideoFullscreenOn() ? 0 : 1, CGSizeZero);
+    }
+    for (AWEDProgressStateChangeContainer *state in gDKUnderlineStates.allObjects) {
+        [state updateProgressSliderUnderView];
     }
 }
 
-// 签名：容器直属 + 普通 UIView + 满宽 + 极薄 + 底色不透明。
-//
-// 不用「贴容器底边」做锚点：beta6 实测该层是 {0, 115.1, 428, 2}、容器高 200，
-// 它贴的是进度条轨道底边（轨道 y 111.1 + 高 4 = 115.1）而不是容器底边，
-// 位置随进度条收放而漂移。改用「底色不透明」——容器里另一条细线是 rgba(1,1,1,0.15)
-// 的半透明分隔线，透明度足以把两者分开，且不依赖任何坐标。
-static BOOL DKIsUnderlineView(UIView *view, UIView *container) {
-    if (object_getClass(view) != [UIView class]) return NO;
+%group DKProgressUnderlineStateHooks
+%hook AWEDProgressStateChangeContainer
 
-    UIColor *color = view.backgroundColor;
-    if (!color || CGColorGetAlpha(color.CGColor) < 0.99) return NO;
-
-    CGRect frame = view.frame;
-    CGFloat height = CGRectGetHeight(frame);
-    return height > 0.0
-        && height <= 2.0 + kDKUnderlineTolerance
-        && fabs(CGRectGetMinX(frame)) <= kDKUnderlineTolerance
-        && fabs(CGRectGetWidth(frame) - CGRectGetWidth(container.bounds)) <= kDKUnderlineTolerance;
+- (void)updateProgressSliderUnderView {
+    [gDKUnderlineStates addObject:self];
+    %orig;
+    if (DKVideoFullscreenOn()) [self progressSliderUnderView].hidden = YES;
 }
 
-static void DKClearUnderline(UIView *view) {
-    if (!objc_getAssociatedObject(view, &kDKUnderlineColorKey)) {
-        objc_setAssociatedObject(view, &kDKUnderlineColorKey, view.backgroundColor,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view, &kDKUnderlineOpaqueKey, @(view.opaque),
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+%end
+%end
+
+%group DKProgressUnderlineFeedHooks
+%hook AWEDProgressFeedContainer
+
+- (UIView *)progressSliderUnderView {
+    UIView *view = %orig;
+    [gDKUnderlineFeeds addObject:self];
+    if (view) {
+        [gDKUnderlineViews addObject:view];
+        // 背景创建后即遮掉绘制，原生后续改色和显隐仍可照常执行。
+        DKAdjustFade(view, DKVideoFullscreenOn() ? 0 : 1, CGSizeZero);
     }
-
-    if (![view.backgroundColor isEqual:UIColor.clearColor]) {
-        view.backgroundColor = UIColor.clearColor;
-    }
-    if (view.opaque) view.opaque = NO;
+    return view;
 }
 
-static void DKRestoreUnderline(UIView *view) {
-    UIColor *color = objc_getAssociatedObject(view, &kDKUnderlineColorKey);
-    if (!color) return;
+%end
+%end
 
-    view.backgroundColor = color;
-    view.opaque = [objc_getAssociatedObject(view, &kDKUnderlineOpaqueKey) boolValue];
-    objc_setAssociatedObject(view, &kDKUnderlineColorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(view, &kDKUnderlineOpaqueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-void DKProgressUnderlineApply(UIView *container) {
-    DKSyncProgressSlidersInView(container);
-    BOOL enabled = DKVideoFullscreenOn();
-
-    for (UIView *view in container.subviews) {
-        // 已接管的视图只按开关决定去留：进度条收起时签名会漂移，据此还原会让黑边重现。
-        if (objc_getAssociatedObject(view, &kDKUnderlineColorKey)) {
-            enabled ? DKClearUnderline(view) : DKRestoreUnderline(view);
-        } else if (enabled && DKIsUnderlineView(view, container)) {
-            DKClearUnderline(view);
-        }
-    }
-}
-
-
+%group DKHideVideoProgressHooks
 %hook AWEFeedProgressSlider
 
 - (void)layoutSubviews {
@@ -138,10 +102,25 @@ void DKProgressUnderlineApply(UIView *container) {
 }
 
 %end
+%end
 
 #pragma mark - 设置项注册
 
 %ctor {
+    Class feed = NSClassFromString(@"AWEDProgressFeedContainer");
+    if ([feed instancesRespondToSelector:@selector(progressSliderUnderView)]) {
+        gDKUnderlineFeeds = [NSHashTable weakObjectsHashTable];
+        gDKUnderlineViews = [NSHashTable weakObjectsHashTable];
+        %init(DKProgressUnderlineFeedHooks);
+    }
+    Class state = NSClassFromString(@"AWEDProgressStateChangeContainer");
+    if ([state instancesRespondToSelector:@selector(updateProgressSliderUnderView)]
+        && [state instancesRespondToSelector:@selector(progressSliderUnderView)]) {
+        gDKUnderlineStates = [NSHashTable weakObjectsHashTable];
+        %init(DKProgressUnderlineStateHooks);
+    }
+    %init(DKHideVideoProgressHooks);
+
     DKSettingsRegister(DKKeyHideVideoProgress, ^AWESettingItemModel *{
         AWESettingItemModel *item = DKMakeSwitch(
             DKKeyHideVideoProgress,

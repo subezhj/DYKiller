@@ -122,3 +122,15 @@ src/Shared/DKUtils.m
 组合约定：自定义“隐藏视频进度条”保留其原默认开启行为，优先于上游“进度条常显”的视觉显示；需要显示上游新增进度条与时长效果时，先关闭自定义隐藏项。底部抬升与上游互动区位移可同时设置，组合效果需要真机确认。
 
 本地完成整合后仍不代表可发布版本。未向 GitHub 推送 tag、分支或触发 CI，也未发布安装包。
+
+## 9. 上游 0.7.4 增量整合记录（2026-12-02）
+
+- 整合分支：`integrate-upstream-0.7.4`，基于 `origin/codex/integrate-upstream-0.6.3`（`b64d83a`）继续合并上游 `upstream/main`（`9673b49`，`DYKiller_0.7.4`），整合版本号为 `0.7.4-custom1`。
+- 共引入上游 `0.6.3 -> 0.7.4` 期间 141 个提交（涵盖消息页/朋友页/搜索页/个人主页精简、长按菜单宫格与液态玻璃、互动图标 SVG/自定义替换、弹幕与发布时间地区改色、系统取色器与渐变编辑、设置搜索与总开关锁定、iPad 全面适配、聊天页顶栏与输入区液态玻璃、悬浮底栏尺寸与动态收缩、顶栏液态玻璃、图文详情页与听抖音液态玻璃、双列作品流沉浸布局与 AI 入口移除、屏蔽视频占用灵动岛、主页顶部设置入口等）。
+- 12 处文本冲突全部按语义保留双方功能处理：
+  - `DKKeys.h` / `DKSettingsLayout.m` / `DouyinHeaders.h`：合并双方键值、前置依赖与私有类声明，去重 `AWEFeedProgressSlider` 与 `AWECommentFullScreenContainerViewController`。
+  - `DKVideoFullscreen.h` / `DKVideoGeometry.xm` / `DKVideoFeedTable.xm` / `DKVideoDetailTable.xm`：保留全屏三档模式（`DKKeyVideoFullscreenMode`）与 DYYY 几何让权（`DKVideoGeometryOn()`），同时接通上游新增的页面沉浸、双列沉浸、播放浮层、进度条底边刷新以及详情表列表容器/直播卡片行高修复。
+  - `DKProgressUnderline.xm`：采纳上游重构的进度条底边背景隐藏与恢复 Hook，保留自定义“隐藏视频进度条”开关与 `DKHideVideoProgressHooks`（显式 `%init` 初始化）。
+  - `DKVideoPageChrome.xm`：保留自定义背景（深灰/主色自适应）、原比例无损、渲染优化、可读性增强与场景分流，融合上游 `getPlayerBackgroundView` 横屏背景取色与 `DKSyncPlayerBackdrop`。
+  - `DKGlassTabBar.xm`：保留底栏文字自动变色、皮肤背景清理与整栏移除高优先级，适配上游动态收缩宿主 `gBarHost`（避免误隐藏宿主视图及修复 `NSNull` `tabID` 守卫），移除已废弃的 `gPlatterGlassStyle` 残留。
+- `.github/scripts/check-integration.py` 已更新以识别上游 0.6.4–0.7.4 的数据驱动设置注册与 Objective-C 分类声明，并将 `integrate-upstream-0.7.4` 加入 `.github/workflows/build.yml` 触发分支。

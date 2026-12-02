@@ -1,12 +1,11 @@
-//
-//  DKSettingsValue.m
-//
+// DKSettingsValue.m — 设置项落盘值的规范化、读取与写入实现。
 
 #import "DKSettingsValue.h"
 #import <ImageIO/ImageIO.h>
 #import <math.h>
+#import "DKColorHex.h"
+#import "DKSVGImage.h"
 
-// 多选一族键的条数上限与单个 ID 的长度上限。
 static const NSUInteger kDKMaxSetCount = 512;
 static const NSUInteger kDKMaxIDLength = 128;
 
@@ -53,7 +52,7 @@ static BOOL DKIntegerFromNumber(NSNumber *number, long long *value) {
     }
 }
 
-// 纯数字字符串（可带负号），兼容早期把数值存成字符串的设置。
+// 解析十进制整数字符串（可带负号），接受以字符串形式保存的整数设置。
 static BOOL DKIntegerFromString(NSString *text, long long *value) {
     NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     BOOL negative = [trimmed hasPrefix:@"-"];
@@ -121,9 +120,28 @@ NSUInteger DKSettingsTextWidth(NSString *text) {
     return [[self alloc] initWithKind:DKSettingsValueKindIDSet key:prefix];
 }
 
++ (instancetype)integerMapWithPrefix:(NSString *)prefix minimum:(long long)minimum maximum:(long long)maximum {
+    DKSettingsValue *value = [[self alloc] initWithKind:DKSettingsValueKindIntegerMap key:prefix];
+    value->_minimum = minimum;
+    value->_maximum = maximum;
+    return value;
+}
+
 + (instancetype)stringWithKey:(NSString *)key maxWidth:(NSUInteger)maxWidth {
     DKSettingsValue *value = [[self alloc] initWithKind:DKSettingsValueKindString key:key];
     value->_maxWidth = maxWidth;
+    return value;
+}
+
++ (instancetype)stringMapWithPrefix:(NSString *)prefix maxWidth:(NSUInteger)maxWidth {
+    DKSettingsValue *value = [[self alloc] initWithKind:DKSettingsValueKindStringMap key:prefix];
+    value->_maxWidth = maxWidth;
+    return value;
+}
+
++ (instancetype)colorWithKey:(NSString *)key gradient:(BOOL)gradient {
+    DKSettingsValue *value = [[self alloc] initWithKind:DKSettingsValueKindColor key:key];
+    value->_minimumColorCount = gradient ? 2 : 1;
     return value;
 }
 
@@ -143,13 +161,17 @@ NSUInteger DKSettingsTextWidth(NSString *text) {
 #pragma mark - 规范化
 
 - (id)normalize:(id)raw reason:(NSString **)reason {
-    if (self.kind != DKSettingsValueKindIDSet && (!raw || raw == NSNull.null)) return NSNull.null;
+    if (self.kind != DKSettingsValueKindIDSet && self.kind != DKSettingsValueKindIntegerMap
+        && self.kind != DKSettingsValueKindStringMap && (!raw || raw == NSNull.null)) return NSNull.null;
     switch (self.kind) {
         case DKSettingsValueKindBool: return [self normalizeBool:raw reason:reason];
         case DKSettingsValueKindInteger: return [self normalizeInteger:raw reason:reason];
         case DKSettingsValueKindIDSet: return [self normalizeIDSet:raw reason:reason];
+        case DKSettingsValueKindIntegerMap: return [self normalizeIntegerMap:raw reason:reason];
+        case DKSettingsValueKindStringMap: return [self normalizeStringMap:raw reason:reason];
         case DKSettingsValueKindImage: return [self normalizeImage:raw reason:reason];
         case DKSettingsValueKindString: return [self normalizeString:raw reason:reason];
+        case DKSettingsValueKindColor: return DKColorHexNormalizeSchemeAlpha(raw, self.minimumColorCount == 2, reason);
     }
     return nil;
 }
@@ -216,6 +238,52 @@ NSUInteger DKSettingsTextWidth(NSString *text) {
     return [ids.allObjects sortedArrayUsingSelector:@selector(compare:)];
 }
 
+- (NSDictionary<NSString *, NSNumber *> *)normalizeIntegerMap:(id)raw reason:(NSString **)reason {
+    if (!raw || raw == NSNull.null) return @{};
+    if (![raw isKindOfClass:NSDictionary.class]) {
+        DKSetReason(reason, @"类型不符");
+        return nil;
+    }
+    if ([raw count] > kDKMaxSetCount) {
+        DKSetReason(reason, @"条目过多");
+        return nil;
+    }
+    NSMutableDictionary *values = [NSMutableDictionary dictionary];
+    for (id identifier in raw) {
+        if (!DKValidID(identifier)) {
+            DKSetReason(reason, @"包含无效的条目");
+            return nil;
+        }
+        NSNumber *number = [self normalizeInteger:raw[identifier] reason:reason];
+        if (!number) return nil;
+        values[identifier] = number;
+    }
+    return values;
+}
+
+- (NSDictionary<NSString *, NSString *> *)normalizeStringMap:(id)raw reason:(NSString **)reason {
+    if (!raw || raw == NSNull.null) return @{};
+    if (![raw isKindOfClass:NSDictionary.class]) {
+        DKSetReason(reason, @"类型不符");
+        return nil;
+    }
+    if ([raw count] > kDKMaxSetCount) {
+        DKSetReason(reason, @"条目过多");
+        return nil;
+    }
+    NSMutableDictionary *values = [NSMutableDictionary dictionary];
+    for (id identifier in raw) {
+        if (!DKValidID(identifier)) {
+            DKSetReason(reason, @"包含无效的条目");
+            return nil;
+        }
+        id text = [self normalizeString:raw[identifier] reason:reason];
+        if (!text) return nil;
+        if (text != NSNull.null) values[identifier] = text;
+    }
+    return values;
+}
+
 - (NSData *)normalizeImage:(id)raw reason:(NSString **)reason {
     if (![raw isKindOfClass:NSData.class]) {
         DKSetReason(reason, @"类型不符");
@@ -225,6 +293,17 @@ NSUInteger DKSettingsTextWidth(NSString *text) {
     if (data.length == 0 || data.length > self.maxBytes) {
         DKSetReason(reason, @"图片大小不符");
         return nil;
+    }
+
+    CGSize svgSize;
+    if ([self.imageTypes containsObject:@"public.svg-image"] && DKSVGImageInspect(data, &svgSize, NULL)) {
+        CGSize size = svgSize;
+        // SVG 使用文档画布，像素尺寸约束留给位图；画布上限由 SVG 检查器统一处理。
+        if (self.square && size.width != size.height) {
+            DKSetReason(reason, @"图片尺寸不符");
+            return nil;
+        }
+        return data;
     }
 
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
@@ -272,6 +351,7 @@ NSUInteger DKSettingsTextWidth(NSString *text) {
     switch (self.kind) {
         case DKSettingsValueKindBool:
         case DKSettingsValueKindInteger:
+        case DKSettingsValueKindColor:
         case DKSettingsValueKindString:
             return [self normalize:[store objectForKey:self.key] reason:NULL] ?: NSNull.null;
         case DKSettingsValueKindIDSet: {
@@ -282,6 +362,24 @@ NSUInteger DKSettingsTextWidth(NSString *text) {
                 if (identifier.length && on.boolValue) [ids addObject:identifier];
             }
             return [ids sortedArrayUsingSelector:@selector(compare:)];
+        }
+        case DKSettingsValueKindIntegerMap: {
+            NSMutableDictionary *values = [NSMutableDictionary dictionary];
+            for (NSString *key in [store dk_keysWithPrefix:self.key]) {
+                NSString *identifier = [key substringFromIndex:self.key.length];
+                NSNumber *number = [self normalizeInteger:[store objectForKey:key] reason:NULL];
+                if (DKValidID(identifier) && number) values[identifier] = number;
+            }
+            return values;
+        }
+        case DKSettingsValueKindStringMap: {
+            NSMutableDictionary *values = [NSMutableDictionary dictionary];
+            for (NSString *key in [store dk_keysWithPrefix:self.key]) {
+                NSString *identifier = [key substringFromIndex:self.key.length];
+                id text = [self normalizeString:[store objectForKey:key] reason:NULL];
+                if (DKValidID(identifier) && [text isKindOfClass:NSString.class]) values[identifier] = text;
+            }
+            return values;
         }
         case DKSettingsValueKindImage: {
             NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:self.path error:NULL];
@@ -296,6 +394,7 @@ NSUInteger DKSettingsTextWidth(NSString *text) {
     switch (self.kind) {
         case DKSettingsValueKindBool:
         case DKSettingsValueKindInteger:
+        case DKSettingsValueKindColor:
         case DKSettingsValueKindString:
             if (value == NSNull.null) [store removeObjectForKey:self.key];
             else [store setObject:value forKey:self.key];
@@ -308,6 +407,28 @@ NSUInteger DKSettingsTextWidth(NSString *text) {
             for (NSString *identifier in selected) {
                 NSString *key = [self.key stringByAppendingString:identifier];
                 if (![[self normalizeBool:[store objectForKey:key] reason:NULL] boolValue]) [store setObject:@YES forKey:key];
+            }
+            break;
+        }
+        case DKSettingsValueKindIntegerMap: {
+            NSDictionary *values = value;
+            for (NSString *key in [store dk_keysWithPrefix:self.key]) {
+                if (!values[[key substringFromIndex:self.key.length]]) [store removeObjectForKey:key];
+            }
+            for (NSString *identifier in values) {
+                NSString *key = [self.key stringByAppendingString:identifier];
+                if (![[store objectForKey:key] isEqual:values[identifier]]) [store setObject:values[identifier] forKey:key];
+            }
+            break;
+        }
+        case DKSettingsValueKindStringMap: {
+            NSDictionary *values = value;
+            for (NSString *key in [store dk_keysWithPrefix:self.key]) {
+                if (!values[[key substringFromIndex:self.key.length]]) [store removeObjectForKey:key];
+            }
+            for (NSString *identifier in values) {
+                NSString *key = [self.key stringByAppendingString:identifier];
+                if (![[store objectForKey:key] isEqual:values[identifier]]) [store setObject:values[identifier] forKey:key];
             }
             break;
         }
