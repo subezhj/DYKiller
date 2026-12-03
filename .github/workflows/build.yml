@@ -20,9 +20,9 @@ permissions:
 
 jobs:
   build:
-    # Pinned on purpose: the glass tab bar needs an iOS 26 SDK, and the macos-latest label
-    # migrates gradually — falling back to macOS 15 breaks the build on undeclared symbols.
-    runs-on: macos-26
+    # Pinned on purpose: the glass tab bar needs an iOS 26 SDK, and macos-26-intel avoids
+    # GitHub Actions macOS arm64 capacity queue timeouts while still providing Xcode 26.
+    runs-on: macos-26-intel
     env:
       THEOS_LOGOS_REV: a62370066a97e36d59b200a9fa10c5091f5e8972
 
