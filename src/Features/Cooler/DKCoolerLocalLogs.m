@@ -27,6 +27,7 @@ static atomic_bool gDKCoolerSilenceLogsEnabled = false;
 static atomic_uint_fast64_t gDKCoolerALogSinkCount = 0;
 
 static int (*orig_open)(const char *path, int oflag, ...) = NULL;
+static int (*orig_openat)(int fd, const char *path, int oflag, ...) = NULL;
 static FILE *(*orig_fopen)(const char *filename, const char *mode) = NULL;
 
 void DKCoolerRefreshLocalLogsFlag(void) {
@@ -71,6 +72,28 @@ static int dk_hooked_open(const char *path, int oflag, ...) {
     return orig_open(path, oflag);
 }
 
+static int dk_hooked_openat(int fd, const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+
+    if (atomic_load_explicit(&gDKCoolerSilenceLogsEnabled, memory_order_relaxed) &&
+        (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_APPEND)) &&
+        DKCoolerIsALogArchivePath(path)) {
+        atomic_fetch_add_explicit(&gDKCoolerALogSinkCount, 1, memory_order_relaxed);
+        return orig_open("/dev/null", O_RDWR);
+    }
+
+    if (oflag & O_CREAT) {
+        return orig_openat(fd, path, oflag, mode);
+    }
+    return orig_openat(fd, path, oflag);
+}
+
 static FILE *dk_hooked_fopen(const char *filename, const char *mode) {
     if (atomic_load_explicit(&gDKCoolerSilenceLogsEnabled, memory_order_relaxed) &&
         mode != NULL && strpbrk(mode, "wa+") != NULL &&
@@ -85,12 +108,13 @@ static void DKInstallALogFileSink(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         DKCoolerRefreshLocalLogsFlag();
-        struct dk_rebinding rebs[2] = {
-            { "open",  (void *)dk_hooked_open,  (void **)&orig_open },
-            { "fopen", (void *)dk_hooked_fopen, (void **)&orig_fopen },
+        struct dk_rebinding rebs[3] = {
+            { "open",   (void *)dk_hooked_open,   (void **)&orig_open },
+            { "openat", (void *)dk_hooked_openat, (void **)&orig_openat },
+            { "fopen",  (void *)dk_hooked_fopen,  (void **)&orig_fopen },
         };
-        if (dk_rebind_symbols(rebs, 2) == 0) {
-            DKCoolerRecordNote(@"M2-LocalLogs", @"已挂载 POSIX open/fopen -> /dev/null 拦截 /Library/alog/*.alog 写盘");
+        if (dk_rebind_symbols(rebs, 3) == 0) {
+            DKCoolerRecordNote(@"M2-LocalLogs", @"已挂载 POSIX open/openat/fopen -> /dev/null 拦截 /Library/alog/*.alog 写盘");
         }
     });
 }
@@ -186,6 +210,10 @@ static void DKInstallLocalLogsHooks(void) {
         @"HMDFPSMonitor",
         @"HMDFluencyMonitor",
         @"HMDMetricKitMonitor",
+        @"HMDUIFrozenMonitor",
+        @"HMDBatteryMonitor",
+        @"HMDPageLoadMonitor",
+        @"HMDNetworkMonitor",
     ];
     NSArray<NSString *> *hmdVoidSels = @[
         @"start",

@@ -66,6 +66,13 @@ BOOL DKCoolerIsBlockedGeckoOrForestTarget(NSString *target) {
             @"live_",
             @"webcast_",
             @"formatlive",
+            @"z_live_lynx_template",
+            // 投屏 / 剪映锚点 / 推广 / 附近钻石入口
+            @"screen_cast",
+            @"nearby_diamond_entrance",
+            @"douyin_mp_publish_lynx_store_promotion",
+            @"jiangying-anchor",
+            @"search_web_optimization_novel",
             // 电商 / 商城 / 营销浮层
             @"ecom",
             @"ecommerce_",
@@ -335,7 +342,10 @@ static void DKInstallForestAndGeckoHooks(void) {
         const char *rawName = class_getName(classes[i]);
         if (!rawName) continue;
 
-        BOOL isForest = (strncmp(rawName, "IESForest", 9) == 0);
+        BOOL isForest = (strncmp(rawName, "IESForest", 9) == 0 ||
+                         strncmp(rawName, "BDXForest", 9) == 0 ||
+                         strncmp(rawName, "BDXRL", 5) == 0 ||
+                         strncmp(rawName, "BDXResourceLoader", 17) == 0);
         BOOL isGurd = (strncmp(rawName, "IESGurd", 7) == 0);
         if (!isForest && !isGurd) continue;
 

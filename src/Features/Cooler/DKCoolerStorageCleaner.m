@@ -46,6 +46,7 @@ BOOL DKCoolerIsProtectedPath(NSString *path) {
             @"AWEFriends",
             @"com.apple.dyld",
             @"mmkv.default",
+            @"bd.turing",
         ];
     });
     for (NSString *token in protectedTokens) {
@@ -190,6 +191,7 @@ static unsigned long long DKCoolerPerformCleanSync(NSString **summaryOut) {
         @"Documents/BDUGLuckyCatPathName",
         @"Documents/shortvideouser/studio_log",
         @"tmp/CommentLivePhotoConsumeCache",
+        @"Library/.datairis",
     ];
     unsigned long long directFreed = 0;
     for (NSString *rel in directClearRelPaths) {
