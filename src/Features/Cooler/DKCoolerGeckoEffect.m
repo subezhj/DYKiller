@@ -1,14 +1,22 @@
-// DKCoolerGeckoEffect.m — M4（Forest 资源框架 + Gecko/IESGurd 非核心频道精准拦截）与 M5（EffectSDK 特效/算法模型下载拦截）。
+// DKCoolerGeckoEffect.m — M4（Forest / BDXRL / Gecko 非核心资源后台预载前置剔除）与 M5（EffectSDK 特效下载拦截）。
 //
-// 实测升级（针对 1h 浸泡测试发现的 gurd_cache +22.73 MB + TTNetDownloaderTopDir +9.71 MB = +32.44 MB/h）：
-// - 抖音 41.5.0 大量 Gecko 资源通过 Forest（IESForest*）拉取，绕过了旧版静态 IESGurdKit Hook；
-// - 现升级为 objc_copyClassList 动态发现全部 IESForest* 与 IESGurd* 类并按数据驱动黑白名单精准拦截，
-//   同时显式放行核心 UI/评论/搜索/个人页与团购下单页（poi_ng_order_center / fe_lynx_cashdesk 等）。
+// 防死循环与防崩溃硬约束（严格遵守）：
+// 1. 仅在后台预载/预取/频道同步入口（preload / prefetch / syncResources / pollWith / enqueueSync / setChannels:）
+//    做前置剔除（Pre-filter），绝不拦截用户主动点击触发的前台 fetchResource / loadResource 按需加载。
+// 2. 严禁吞掉带 completion / callback / handler 回调的方法（防止 dispatch_group 挂死或触发 UIFrozen）：
+//    - 带回调的批量频道方法，仅做数组/字典剔除后继续交由原实现执行（保证回调必达）；
+//    - 不带回调的后台 preload/prefetch 方法才直接前置跳过。
+// 3. 单 target 熔断冷却（os_unfair_lock 线程安全）：同一频道/URL 在 15 秒内连续命中 >= 3 次即自动放行，
+//    彻底杜绝业务代码递归重试死循环。
+// 4. 双独立开关：
+//    - DKKeyCoolerFilterGeckoChannels：非核心资源后台预载拦截（投屏/直播/电商/问卷/广告/推广/小程序）
+//    - DKKeyCoolerFilterGrouponPreload：团购/收银台后台预载拦截（poi_ng_order_center / life_mc_lynx_* / fe_lynx_cashdesk*）
 
 #import "DKCoolerRuntime.h"
 #import "DKKeys.h"
 #import "DKUtils.h"
 #import <UIKit/UIKit.h>
+#import <os/lock.h>
 #import <stdatomic.h>
 #import <string.h>
 
@@ -18,10 +26,57 @@ uint64_t DKCoolerForestBlockedHitCount(void) {
     return (uint64_t)atomic_load_explicit(&gDKCoolerForestBlockedCount, memory_order_relaxed);
 }
 
-#pragma mark - M4：Forest / Gecko (IESGurd) 数据驱动黑白名单判定
+#pragma mark - 单 target 熔断保护（15s 内连续命中 >= 3 次自动放行，防递归死循环）
+
+static os_unfair_lock gDKCircuitLock = OS_UNFAIR_LOCK_INIT;
+static const NSTimeInterval kDKCircuitWindowSec = 15.0;
+static const NSUInteger kDKCircuitMaxHits = 3;
+
+static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *DKCircuitTable(void) {
+    static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ table = [NSMutableDictionary dictionary]; });
+    return table;
+}
+
+/// 返回 YES 表示允许本次拦截；若同一 key 在 15 秒内已拦截 >= 3 次，返回 NO（熔断放行）。
+static BOOL DKCoolerCircuitShouldBlockTarget(NSString *targetKey) {
+    if (!targetKey.length) return NO;
+    // 截断超长 URL 作为稳定 key，限制内存占用
+    NSString *key = (targetKey.length > 160) ? [targetKey substringToIndex:160] : targetKey;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL allowBlock = YES;
+
+    os_unfair_lock_lock(&gDKCircuitLock);
+    NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *table = DKCircuitTable();
+    if (table.count > 256) {
+        [table removeAllObjects];
+    }
+    NSArray<NSNumber *> *rec = table[key];
+    NSUInteger count = 0;
+    CFAbsoluteTime windowStart = now;
+    if (rec.count == 2) {
+        CFAbsoluteTime prevStart = rec[0].doubleValue;
+        NSUInteger prevCount = rec[1].unsignedIntegerValue;
+        if ((now - prevStart) <= kDKCircuitWindowSec) {
+            windowStart = prevStart;
+            count = prevCount;
+        }
+    }
+    if (count >= kDKCircuitMaxHits) {
+        allowBlock = NO;
+    } else {
+        table[key] = @[ @(windowStart), @(count + 1) ];
+        allowBlock = YES;
+    }
+    os_unfair_lock_unlock(&gDKCircuitLock);
+    return allowBlock;
+}
+
+#pragma mark - M4：数据驱动黑白名单判定（双独立开关）
 
 static BOOL DKCoolerIsCoreTarget(NSString *lower) {
-    // 核心 UI、播放器、评论、搜索、个人页与团购/支付核心页面一律显式放行。
+    // 核心 UI、播放器、评论、搜索、个人页频道一律显式放行。
     static NSArray<NSString *> *coreKeywords;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -38,13 +93,6 @@ static BOOL DKCoolerIsCoreTarget(NSString *lower) {
             @"pia_runtime",
             @"music_resource",
             @"mix_page",
-            // 团购 / 本地生活核心页面（保持可用，不卡死）
-            @"poi_ng_order_center",
-            @"aweme_poi_lynx",
-            @"life_groupon",
-            @"fe_lynx_cashdesk",
-            @"cjzf",
-            @"anchor_landing",
         ];
     });
     for (NSString *kw in coreKeywords) {
@@ -53,26 +101,23 @@ static BOOL DKCoolerIsCoreTarget(NSString *lower) {
     return NO;
 }
 
-BOOL DKCoolerIsBlockedGeckoOrForestTarget(NSString *target) {
-    if (![target isKindOfClass:NSString.class] || !target.length) return NO;
-    NSString *lower = target.lowercaseString;
-    if (DKCoolerIsCoreTarget(lower)) return NO;
-
-    static NSArray<NSString *> *blockedKeywords;
+static BOOL DKCoolerMatchesNonCoreJunk(NSString *lower) {
+    static NSArray<NSString *> *junkKeywords;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        blockedKeywords = @[
+        junkKeywords = @[
             // 直播 / 秀场
             @"live_",
             @"webcast_",
             @"formatlive",
             @"z_live_lynx_template",
-            // 投屏 / 剪映锚点 / 推广 / 附近钻石入口
+            // 投屏 / 剪映锚点 / 推广 / 附近钻石入口 / 小说
             @"screen_cast",
             @"nearby_diamond_entrance",
             @"douyin_mp_publish_lynx_store_promotion",
             @"jiangying-anchor",
             @"search_web_optimization_novel",
+            @"novel_",
             // 电商 / 商城 / 营销浮层
             @"ecom",
             @"ecommerce_",
@@ -81,7 +126,7 @@ BOOL DKCoolerIsBlockedGeckoOrForestTarget(NSString *target) {
             @"morphling_activity",
             @"morphling_hotspot",
             @"morphling_medical",
-            // 广告 / 弹窗 / 拉活 / 问卷 / 短剧条 / 激励 / 小说 / 小程序
+            // 广告 / 弹窗 / 拉活 / 问卷 / 短剧条 / 激励 / 小程序
             @"ad_lynx",
             @"ad_unity",
             @"ad-search-brand",
@@ -96,31 +141,58 @@ BOOL DKCoolerIsBlockedGeckoOrForestTarget(NSString *target) {
             @"fe_lynx_playlet",
             @"fe_lynx_yellow_bar",
             @"im_incentive",
-            @"life_mc_dy_lynx_marketing",
-            @"life_mc_dy_rlynx_marketing",
-            @"life_mc_lynx_free_samples",
-            @"novel_",
             @"gecko_bytecycle_test",
             @"tma",
         ];
     });
-    for (NSString *kw in blockedKeywords) {
-        if ([lower containsString:kw]) {
-            return YES;
-        }
+    for (NSString *kw in junkKeywords) {
+        if ([lower containsString:kw]) return YES;
     }
     return NO;
 }
 
-static BOOL DKCoolerObjectMatchesBlockedForestTarget(id obj) {
-    if (!obj) return NO;
+static BOOL DKCoolerMatchesGrouponCashdesk(NSString *lower) {
+    static NSArray<NSString *> *grouponKeywords;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        grouponKeywords = @[
+            @"poi_ng_order_center",
+            @"fe_lynx_cashdesk",
+            @"life_mc_lynx_",
+            @"life_mc_dy_",
+            @"aweme_poi_lynx",
+            @"life_groupon",
+        ];
+    });
+    for (NSString *kw in grouponKeywords) {
+        if ([lower containsString:kw]) return YES;
+    }
+    return NO;
+}
+
+BOOL DKCoolerIsBlockedGeckoOrForestTarget(NSString *target) {
+    if (![target isKindOfClass:NSString.class] || !target.length) return NO;
+    NSString *lower = target.lowercaseString;
+    if (DKCoolerIsCoreTarget(lower)) return NO;
+
+    if (DKPrefBool(DKKeyCoolerFilterGeckoChannels) && DKCoolerMatchesNonCoreJunk(lower)) {
+        return YES;
+    }
+    if (DKPrefBool(DKKeyCoolerFilterGrouponPreload) && DKCoolerMatchesGrouponCashdesk(lower)) {
+        return YES;
+    }
+    return NO;
+}
+
+static NSString *DKCoolerExtractBlockedKeyFromObject(id obj) {
+    if (!obj) return nil;
     if ([obj isKindOfClass:NSString.class]) {
-        return DKCoolerIsBlockedGeckoOrForestTarget((NSString *)obj);
+        return DKCoolerIsBlockedGeckoOrForestTarget((NSString *)obj) ? (NSString *)obj : nil;
     }
     if ([obj isKindOfClass:NSURL.class]) {
-        return DKCoolerIsBlockedGeckoOrForestTarget([(NSURL *)obj absoluteString]);
+        NSString *s = [(NSURL *)obj absoluteString];
+        return DKCoolerIsBlockedGeckoOrForestTarget(s) ? s : nil;
     }
-    // 检查 Forest Request / Parameters 对象上的常见属性（@try/@catch 兜底）
     static NSArray<NSString *> *keys;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -130,15 +202,16 @@ static BOOL DKCoolerObjectMatchesBlockedForestTarget(id obj) {
         @try {
             id val = [obj valueForKey:k];
             if ([val isKindOfClass:NSString.class] && DKCoolerIsBlockedGeckoOrForestTarget((NSString *)val)) {
-                return YES;
+                return (NSString *)val;
             }
-            if ([val isKindOfClass:NSURL.class] && DKCoolerIsBlockedGeckoOrForestTarget([(NSURL *)val absoluteString])) {
-                return YES;
+            if ([val isKindOfClass:NSURL.class]) {
+                NSString *s = [(NSURL *)val absoluteString];
+                if (DKCoolerIsBlockedGeckoOrForestTarget(s)) return s;
             }
         } @catch (__unused NSException *e) {
         }
     }
-    return NO;
+    return nil;
 }
 
 static NSArray *DKCoolerFilterChannelArray(id input, BOOL *didFilterOut) {
@@ -147,7 +220,9 @@ static NSArray *DKCoolerFilterChannelArray(id input, BOOL *didFilterOut) {
     NSMutableArray *kept = [NSMutableArray arrayWithCapacity:channels.count];
     BOOL changed = NO;
     for (id item in channels) {
-        if ([item isKindOfClass:NSString.class] && DKCoolerIsBlockedGeckoOrForestTarget((NSString *)item)) {
+        if ([item isKindOfClass:NSString.class] &&
+            DKCoolerIsBlockedGeckoOrForestTarget((NSString *)item) &&
+            DKCoolerCircuitShouldBlockTarget((NSString *)item)) {
             changed = YES;
             atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
             continue;
@@ -178,7 +253,10 @@ static NSDictionary *DKCoolerFilterChannelDictionary(id input, BOOL *didFilterOu
     return changed ? [kept copy] : dict;
 }
 
-// 校验方法所有参数均为 ObjC 对象（@），避免标量触发 ARC objc_retain 闪退。
+static BOOL DKCoolerFilterEnabled(void) {
+    return DKPrefBool(DKKeyCoolerFilterGeckoChannels) || DKPrefBool(DKKeyCoolerFilterGrouponPreload);
+}
+
 static BOOL DKCoolerAllArgsAreObjects(Method m) {
     unsigned int argCount = method_getNumberOfArguments(m);
     for (unsigned int i = 2; i < argCount; i++) {
@@ -189,7 +267,26 @@ static BOOL DKCoolerAllArgsAreObjects(Method m) {
     return YES;
 }
 
-static BOOL DKCoolerHookGeckoMethod(NSString *mod, NSString *clsName, SEL sel, BOOL isClassMethod) {
+static BOOL DKCoolerSelectorHasCallback(const char *selName) {
+    if (!selName) return NO;
+    return (strstr(selName, "completion") != NULL ||
+            strstr(selName, "Completion") != NULL ||
+            strstr(selName, "callback") != NULL ||
+            strstr(selName, "Callback") != NULL ||
+            strstr(selName, "handler") != NULL ||
+            strstr(selName, "Handler") != NULL ||
+            strstr(selName, "block") != NULL ||
+            strstr(selName, "Block") != NULL);
+}
+
+/// 仅对后台预载/频道同步方法做前置剔除：
+/// - 若方法含 completion/callback（hasCallback == YES）：只做数组/字典剔除后继续调用原实现，绝不吞掉回调；
+/// - 若方法不含回调（hasCallback == NO）：命中黑名单且未触发熔断时直接前置跳过。
+static BOOL DKCoolerHookPreloadOrSyncMethod(NSString *mod,
+                                            NSString *clsName,
+                                            SEL sel,
+                                            BOOL isClassMethod,
+                                            BOOL hasCallback) {
     Class cls = NSClassFromString(clsName);
     if (!cls) return NO;
     Method m = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
@@ -208,16 +305,19 @@ static BOOL DKCoolerHookGeckoMethod(NSString *mod, NSString *clsName, SEL sel, B
         if (returnsObj) {
             block = ^id(id self, id a1) {
                 id f1 = a1;
-                if (DKPrefBool(DKKeyCoolerFilterGeckoChannels)) {
+                if (DKCoolerFilterEnabled()) {
                     if ([a1 isKindOfClass:NSArray.class]) {
                         f1 = DKCoolerFilterChannelArray(a1, NULL);
-                        if ([(NSArray *)f1 count] == 0) return nil;
+                        if (!hasCallback && [(NSArray *)f1 count] == 0) return nil;
                     } else if ([a1 isKindOfClass:NSDictionary.class]) {
                         f1 = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)f1 count] == 0) return nil;
-                    } else if (DKCoolerObjectMatchesBlockedForestTarget(a1)) {
-                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                        return nil;
+                        if (!hasCallback && [(NSDictionary *)f1 count] == 0) return nil;
+                    } else if (!hasCallback) {
+                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1);
+                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                            return nil;
+                        }
                     }
                 }
                 return origIMP ? ((id (*)(id, SEL, id))origIMP)(self, sel, f1) : nil;
@@ -225,16 +325,19 @@ static BOOL DKCoolerHookGeckoMethod(NSString *mod, NSString *clsName, SEL sel, B
         } else {
             block = ^(id self, id a1) {
                 id f1 = a1;
-                if (DKPrefBool(DKKeyCoolerFilterGeckoChannels)) {
+                if (DKCoolerFilterEnabled()) {
                     if ([a1 isKindOfClass:NSArray.class]) {
                         f1 = DKCoolerFilterChannelArray(a1, NULL);
-                        if ([(NSArray *)f1 count] == 0) return;
+                        if (!hasCallback && [(NSArray *)f1 count] == 0) return;
                     } else if ([a1 isKindOfClass:NSDictionary.class]) {
                         f1 = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)f1 count] == 0) return;
-                    } else if (DKCoolerObjectMatchesBlockedForestTarget(a1)) {
-                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                        return;
+                        if (!hasCallback && [(NSDictionary *)f1 count] == 0) return;
+                    } else if (!hasCallback) {
+                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1);
+                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                            return;
+                        }
                     }
                 }
                 if (origIMP) ((void (*)(id, SEL, id))origIMP)(self, sel, f1);
@@ -244,19 +347,22 @@ static BOOL DKCoolerHookGeckoMethod(NSString *mod, NSString *clsName, SEL sel, B
         if (returnsObj) {
             block = ^id(id self, id a1, id a2) {
                 id f1 = a1, f2 = a2;
-                if (DKPrefBool(DKKeyCoolerFilterGeckoChannels)) {
+                if (DKCoolerFilterEnabled()) {
                     if ([a1 isKindOfClass:NSArray.class]) {
                         f1 = DKCoolerFilterChannelArray(a1, NULL);
-                        if ([(NSArray *)f1 count] == 0) return nil;
+                        if (!hasCallback && [(NSArray *)f1 count] == 0) return nil;
                     } else if ([a1 isKindOfClass:NSDictionary.class]) {
                         f1 = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)f1 count] == 0) return nil;
+                        if (!hasCallback && [(NSDictionary *)f1 count] == 0) return nil;
                     } else if ([a2 isKindOfClass:NSArray.class]) {
                         f2 = DKCoolerFilterChannelArray(a2, NULL);
-                        if ([(NSArray *)f2 count] == 0) return nil;
-                    } else if (DKCoolerObjectMatchesBlockedForestTarget(a1) || DKCoolerObjectMatchesBlockedForestTarget(a2)) {
-                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                        return nil;
+                        if (!hasCallback && [(NSArray *)f2 count] == 0) return nil;
+                    } else if (!hasCallback) {
+                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1) ?: DKCoolerExtractBlockedKeyFromObject(a2);
+                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                            return nil;
+                        }
                     }
                 }
                 return origIMP ? ((id (*)(id, SEL, id, id))origIMP)(self, sel, f1, f2) : nil;
@@ -264,19 +370,22 @@ static BOOL DKCoolerHookGeckoMethod(NSString *mod, NSString *clsName, SEL sel, B
         } else {
             block = ^(id self, id a1, id a2) {
                 id f1 = a1, f2 = a2;
-                if (DKPrefBool(DKKeyCoolerFilterGeckoChannels)) {
+                if (DKCoolerFilterEnabled()) {
                     if ([a1 isKindOfClass:NSArray.class]) {
                         f1 = DKCoolerFilterChannelArray(a1, NULL);
-                        if ([(NSArray *)f1 count] == 0) return;
+                        if (!hasCallback && [(NSArray *)f1 count] == 0) return;
                     } else if ([a1 isKindOfClass:NSDictionary.class]) {
                         f1 = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)f1 count] == 0) return;
+                        if (!hasCallback && [(NSDictionary *)f1 count] == 0) return;
                     } else if ([a2 isKindOfClass:NSArray.class]) {
                         f2 = DKCoolerFilterChannelArray(a2, NULL);
-                        if ([(NSArray *)f2 count] == 0) return;
-                    } else if (DKCoolerObjectMatchesBlockedForestTarget(a1) || DKCoolerObjectMatchesBlockedForestTarget(a2)) {
-                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                        return;
+                        if (!hasCallback && [(NSArray *)f2 count] == 0) return;
+                    } else if (!hasCallback) {
+                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1) ?: DKCoolerExtractBlockedKeyFromObject(a2);
+                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                            return;
+                        }
                     }
                 }
                 if (origIMP) ((void (*)(id, SEL, id, id))origIMP)(self, sel, f1, f2);
@@ -286,16 +395,19 @@ static BOOL DKCoolerHookGeckoMethod(NSString *mod, NSString *clsName, SEL sel, B
         if (returnsObj) {
             block = ^id(id self, id a1, id a2, id a3) {
                 id f1 = a1, f2 = a2, f3 = a3;
-                if (DKPrefBool(DKKeyCoolerFilterGeckoChannels)) {
+                if (DKCoolerFilterEnabled()) {
                     if ([a2 isKindOfClass:NSArray.class]) {
                         f2 = DKCoolerFilterChannelArray(a2, NULL);
-                        if ([(NSArray *)f2 count] == 0) return nil;
+                        if (!hasCallback && [(NSArray *)f2 count] == 0) return nil;
                     } else if ([a1 isKindOfClass:NSDictionary.class]) {
                         f1 = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)f1 count] == 0) return nil;
-                    } else if (DKCoolerObjectMatchesBlockedForestTarget(a1) || DKCoolerObjectMatchesBlockedForestTarget(a2)) {
-                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                        return nil;
+                        if (!hasCallback && [(NSDictionary *)f1 count] == 0) return nil;
+                    } else if (!hasCallback) {
+                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1) ?: DKCoolerExtractBlockedKeyFromObject(a2);
+                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                            return nil;
+                        }
                     }
                 }
                 return origIMP ? ((id (*)(id, SEL, id, id, id))origIMP)(self, sel, f1, f2, f3) : nil;
@@ -303,16 +415,19 @@ static BOOL DKCoolerHookGeckoMethod(NSString *mod, NSString *clsName, SEL sel, B
         } else {
             block = ^(id self, id a1, id a2, id a3) {
                 id f1 = a1, f2 = a2, f3 = a3;
-                if (DKPrefBool(DKKeyCoolerFilterGeckoChannels)) {
+                if (DKCoolerFilterEnabled()) {
                     if ([a2 isKindOfClass:NSArray.class]) {
                         f2 = DKCoolerFilterChannelArray(a2, NULL);
-                        if ([(NSArray *)f2 count] == 0) return;
+                        if (!hasCallback && [(NSArray *)f2 count] == 0) return;
                     } else if ([a1 isKindOfClass:NSDictionary.class]) {
                         f1 = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)f1 count] == 0) return;
-                    } else if (DKCoolerObjectMatchesBlockedForestTarget(a1) || DKCoolerObjectMatchesBlockedForestTarget(a2)) {
-                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                        return;
+                        if (!hasCallback && [(NSDictionary *)f1 count] == 0) return;
+                    } else if (!hasCallback) {
+                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1) ?: DKCoolerExtractBlockedKeyFromObject(a2);
+                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                            return;
+                        }
                     }
                 }
                 if (origIMP) ((void (*)(id, SEL, id, id, id))origIMP)(self, sel, f1, f2, f3);
@@ -330,7 +445,6 @@ static BOOL DKCoolerHookGeckoMethod(NSString *mod, NSString *clsName, SEL sel, B
 static void DKInstallForestAndGeckoHooks(void) {
     NSString *mod = @"M4-ForestGecko";
 
-    // 通过 objc_copyClassList 动态发现抖音 41.5.0 中真实加载的 IESForest* 与 IESGurd* 类
     unsigned int classCount = 0;
     Class *classes = objc_copyClassList(&classCount);
     if (!classes) return;
@@ -362,23 +476,21 @@ static void DKInstallForestAndGeckoHooks(void) {
                 const char *selName = sel_getName(sel);
                 if (!selName) continue;
 
+                BOOL hasCallback = DKCoolerSelectorHasCallback(selName);
                 BOOL match = NO;
                 if (isForest) {
-                    // 仅拦截 Forest 的资源拉取/预加载入口，不动配置/模型/初始化方法
-                    match = (strncmp(selName, "fetchResource", 13) == 0 ||
-                             strncmp(selName, "preload", 7) == 0 ||
-                             strncmp(selName, "prefetch", 8) == 0 ||
-                             strncmp(selName, "loadResource", 12) == 0 ||
-                             strncmp(selName, "downloadWith", 12) == 0);
+                    // 严守底线：仅拦截后台 preload / prefetch 入口，绝不拦截前台按需 fetchResource / loadResource！
+                    match = (strncmp(selName, "preload", 7) == 0 ||
+                             strncmp(selName, "prefetch", 8) == 0);
                 } else if (isGurd) {
-                    // 拦截 IESGurd 的频道同步与轮询入口
+                    // 拦截 IESGurd 批量频道同步/轮询组装入口（带回调的方法仅剔除黑名单后透传原实现）
                     match = (strncmp(selName, "syncResources", 13) == 0 ||
                              strncmp(selName, "pollWith", 8) == 0 ||
                              strncmp(selName, "enqueueSync", 11) == 0 ||
                              strcmp(selName, "setChannels:") == 0);
                 }
 
-                if (match && DKCoolerHookGeckoMethod(mod, clsName, sel, isClassMethod)) {
+                if (match && DKCoolerHookPreloadOrSyncMethod(mod, clsName, sel, isClassMethod, hasCallback)) {
                     if (isForest) forestHooks++;
                     else gurdHooks++;
                 }
@@ -389,7 +501,7 @@ static void DKInstallForestAndGeckoHooks(void) {
     free(classes);
 
     if (forestHooks > 0 || gurdHooks > 0) {
-        DKCoolerRecordNote(mod, [NSString stringWithFormat:@"动态命中 Forest %lu 个 / IESGurd %lu 个方法",
+        DKCoolerRecordNote(mod, [NSString stringWithFormat:@"动态命中 Forest/BDXRL 预载 %lu 个 / IESGurd 同步 %lu 个方法",
                                  (unsigned long)forestHooks, (unsigned long)gurdHooks]);
     }
 }
@@ -408,13 +520,8 @@ static void DKInstallEffectSDKHooks(void) {
         @"IESEffectModelDownloader",
         @"AWEStudioEffectDownloader",
     ];
+    // 仅拦截无回调的后台预取入口，避免吞掉前台特效下载回调导致卡死
     NSArray<NSString *> *effectVoidSels = @[
-        @"downloadEffect:completion:",
-        @"downloadEffect:progress:completion:",
-        @"downloadAlgorithmModel:completion:",
-        @"downloadModelWithNames:completion:",
-        @"fetchEffectList:completion:",
-        @"fetchEffectListWithPanel:completion:",
         @"prefetchEffects:",
         @"startDownload:",
     ];

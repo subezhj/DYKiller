@@ -39,12 +39,22 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
         });
     });
 
-    // M4：Forest + Gecko (IESGurd) 非核心频道精准拦截
+    // M4-1：Forest / BDXRL / Gecko 非核心资源后台预载拦截
     DKSettingsRegister(DKKeyCoolerFilterGeckoChannels, ^AWESettingItemModel *{
         AWESettingItemModel *item = DKMakeSwitch(
             DKKeyCoolerFilterGeckoChannels,
-            @"Forest / Gecko 非核心频道拦截",
-            @"动态拦截 IESForest 与 IESGurd 拉取直播、电商/商城、广告弹窗、问卷与小程序频道，完整放行核心 UI、评论、搜索、个人页与团购下单页。"
+            @"非核心资源后台预载拦截",
+            @"仅在 Forest/BDXRL/IESGurd 后台预载与频道同步入口前置剔除投屏、直播、电商、广告弹窗、问卷、剪映锚点与小程序；不拦截用户主动点击的前台按需加载，内置连续 3 次自动熔断放行。"
+        );
+        return DKSettingsNeedsRestart(item);
+    });
+
+    // M4-2：团购/收银台后台预载独立拦截开关
+    DKSettingsRegister(DKKeyCoolerFilterGrouponPreload, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeSwitch(
+            DKKeyCoolerFilterGrouponPreload,
+            @"团购/收银台后台预载拦截",
+            @"独立拦截 poi_ng_order_center、life_mc_lynx_* 与 fe_lynx_cashdesk* 的后台静默预载（节省 ~14 MB）；不拦截用户主动点开团购/收银台的前台加载。"
         );
         return DKSettingsNeedsRestart(item);
     });

@@ -609,8 +609,9 @@ static NSString *const DKKeyCoolerPreferHardwareDecode = @"DYKillerCoolerPreferH
 // M3：限制视频预加载队列深度开关与档位（0=1条 / 1=2条 / 2=0条）
 static NSString *const DKKeyCoolerLimitPreload         = @"DYKillerCoolerLimitPreload";
 static NSString *const DKKeyCoolerPreloadDepth         = @"DYKillerCoolerPreloadDepth";
-// M4：Gecko (IESGurd) 非核心频道拦截
+// M4：Forest / BDXRL / Gecko 非核心资源后台预载拦截 + 团购/收银台后台预载独立开关
 static NSString *const DKKeyCoolerFilterGeckoChannels  = @"DYKillerCoolerFilterGeckoChannels";
+static NSString *const DKKeyCoolerFilterGrouponPreload = @"DYKillerCoolerFilterGrouponPreload";
 // M5：EffectSDK 特效与算法模型下载拦截
 static NSString *const DKKeyCoolerBlockEffectSDK       = @"DYKillerCoolerBlockEffectSDK";
 // M6：退后台安全保洁（24h 冷却，永久保护草稿/登录态/IM）与手动保洁/诊断入口

@@ -612,6 +612,7 @@ static NSArray<DKSettingsSection *> *DKBuildMain(void) {
             DKRow(DKKeyCoolerDisablePitaya, @"ic_module_outlined_20"),
             DKRow(DKKeyCoolerSilenceLocalLogs, @"ic_text_outlined_20"),
             DKRow(DKKeyCoolerFilterGeckoChannels, @"ic_funnel_outlined_20"),
+            DKRow(DKKeyCoolerFilterGrouponPreload, @"ic_bag_outlined_20"),
             DKRow(DKKeyCoolerBlockEffectSDK, @"ic_magic_outlined_20"),
         ]),
         DKSection(@"解码与预加载降温", @[
