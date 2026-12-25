@@ -1,4 +1,9 @@
-// DKCoolerPerfProfiler.m — M7：轻量级性能分析器实现（schema v1，严格遵守零开销 OFF 与安全红线）。
+// DKCoolerPerfProfiler.m — M7 v1.1：轻量级性能分析器（schema v1.1，内存 VM user_tag 拆解 + is_main/安全队列名 + 低耗时两阶段采样）。
+//
+// 硬约束：
+// - 无 __attribute__((constructor))，不持久化开启态，OFF 态严格 0 开销；
+// - 绝不挂起任何线程（尤其主线程），绝不直接解引用陌生指针（dispatch_qaddr 仅通过 vm_read_overwrite 安全读取）；
+// - 严格释放全部 Mach port 与 VM 内存，绝不触碰草稿/登录/IM/dyld 路径。
 
 #import "DKCoolerPerfProfiler.h"
 #import "DKCoolerRuntime.h"
@@ -11,6 +16,8 @@
 #import <fcntl.h>
 #import <mach/mach.h>
 #import <mach/mach_time.h>
+#import <mach/vm_map.h>
+#import <mach/vm_statistics.h>
 #import <pthread.h>
 #import <stdatomic.h>
 #import <string.h>
@@ -18,14 +25,16 @@
 #import <sys/stat.h>
 #import <unistd.h>
 
-#pragma mark - 常量与进程内状态（无 __attribute__((constructor))，冷启动恒 OFF）
+#pragma mark - 常量与进程内状态（冷启动恒 OFF）
 
 static const NSUInteger kDKPerfMaxThreadsPerTick   = 512;
 static const NSUInteger kDKPerfMaxWindows          = 60;
 static const NSUInteger kDKPerfMaxMinutes          = 60;
 static const NSUInteger kDKPerfMaxEvents           = 64;
 static const NSUInteger kDKPerfMaxDirEntries       = 64;
+static const NSUInteger kDKPerfMaxVMRegions        = 4096;
 static const uint64_t   kDKPerfDirBudgetNs         = 3000000ULL;    // 3 ms
+static const uint64_t   kDKPerfVMBudgetNs          = 8000000ULL;    // 8 ms
 static const uint64_t   kDKPerfTickBudgetUs        = 10000ULL;      // 10 ms
 static const NSUInteger kDKPerfMaxReportBytes      = 250U * 1024U;  // 250 KiB (< 256 KiB)
 static const uint64_t   kDKPerfBaseIntervalSec     = 10ULL;
@@ -33,6 +42,7 @@ static const uint64_t   kDKPerfSlowIntervalSec     = 20ULL;
 static const uint64_t   kDKPerfBaselineDelaySec    = 5ULL;
 
 typedef int (*DKProcPidRusageFn)(int pid, int flavor, rusage_info_t *buffer);
+typedef size_t (*DKOsProcAvailMemFn)(void);
 
 static atomic_bool gDKPerfEnabled        = false;
 static atomic_bool gDKPerfStopping       = false;
@@ -57,12 +67,17 @@ static uint64_t DKMachNowNs(void) {
 typedef struct {
     uint64_t tid;
     uint64_t cpu_us;
-    uint64_t sample_ns;
+    uint64_t dispatch_qaddr;
+    double   delta_pct;
+    double   kern_pct;
+    double   sort_key;
     int32_t  run_state;
     int32_t  suspend_count;
-    int32_t  cpu_usage_scaled; // 0..TH_USAGE_SCALE
+    mach_msg_type_number_t list_idx;
     BOOL     is_self_worker;
+    BOOL     is_main;
     char     raw_name[64];
+    char     queue_label[64];
 } DKThreadRawSample;
 
 typedef struct {
@@ -77,6 +92,7 @@ typedef struct {
 
 @interface DKPerfSession : NSObject
 @property (nonatomic, assign) uint64_t generation;
+@property (nonatomic, assign) uint64_t mainThreadTid;
 @property (nonatomic, copy) NSString *sessionID;
 @property (nonatomic, copy) NSString *startUTC;
 @property (nonatomic, assign) uint64_t startNs;
@@ -97,8 +113,7 @@ typedef struct {
 @property (nonatomic, assign) uint64_t prevALogHits;
 @property (nonatomic, assign) uint64_t prevForestHits;
 
-// 60s 目录采样与分钟聚合
-@property (nonatomic, assign) uint64_t lastDirTickNs;
+// 60s 目录与 VM user_tag 采样 + 分钟聚合
 @property (nonatomic, assign) DKDirStat prevReadyStat;
 @property (nonatomic, assign) DKDirStat prevHmdStat;
 @property (nonatomic, assign) uint64_t minuteStartNs;
@@ -107,6 +122,12 @@ typedef struct {
 @property (nonatomic, assign) NSUInteger minCpuCount;
 @property (nonatomic, assign) uint64_t minFootprintLast;
 @property (nonatomic, assign) uint64_t minFootprintPeak;
+@property (nonatomic, assign) uint64_t minInternalLast;
+@property (nonatomic, assign) uint64_t minCompressedLast;
+@property (nonatomic, assign) uint64_t minExternalLast;
+@property (nonatomic, assign) uint64_t minReusableLast;
+@property (nonatomic, assign) uint64_t minPurgeableLast;
+@property (nonatomic, assign) uint64_t minAvailLast;
 @property (nonatomic, assign) uint64_t minDiskDelta;
 @property (nonatomic, assign) uint64_t minWkupDelta;
 @property (nonatomic, assign) uint64_t minALogDelta;
@@ -137,9 +158,10 @@ typedef struct {
 @end
 
 @implementation DKPerfSession
-- (instancetype)initWithGeneration:(uint64_t)gen {
+- (instancetype)initWithGeneration:(uint64_t)gen mainTid:(uint64_t)mainTid {
     if ((self = [super init])) {
         _generation = gen;
+        _mainThreadTid = mainTid;
         _sessionID = [[NSUUID UUID].UUIDString substringToIndex:8];
         NSDateFormatter *iso = [[NSDateFormatter alloc] init];
         iso.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -165,7 +187,6 @@ typedef struct {
 }
 @end
 
-// 全局控制器状态（受主线程开关序列与串行队列保护）
 static dispatch_queue_t  gDKPerfQueue = nil;
 static dispatch_source_t gDKPerfTimer = nil;
 static DKPerfSession    *gDKPerfSession = nil;
@@ -174,21 +195,22 @@ static id                gDKObsResign = nil;
 
 #pragma mark - 脱敏名称允许列表（不写 URL、参数、路径或用户标识）
 
-static NSString *DKSanitizeThreadName(DKPerfSession *session, const char *raw) {
-    if (!raw || raw[0] == '\0') return @"unknown";
+static NSString *DKSanitizeLabel(DKPerfSession *session, const char *raw, NSString *fallbackPrefix) {
+    if (!raw || raw[0] == '\0') return nil;
     size_t len = strnlen(raw, 48);
     NSString *name = [[NSString alloc] initWithBytes:raw length:len encoding:NSUTF8StringEncoding];
-    if (!name.length) return @"unknown";
+    if (!name.length) return nil;
 
     static NSArray<NSString *> *allowPrefixes;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         allowPrefixes = @[
-            @"com.apple.", @"com.bytedance.", @"com.dykiller.",
+            @"com.apple.", @"com.bytedance.", @"com.dykiller.", @"org.",
             @"BDALog", @"TT", @"AWE", @"IES", @"Pitaya", @"PTY",
             @"Lynx", @"HMD", @"Chromium", @"Cronet", @"AV", @"Audio",
             @"Media", @"Metal", @"CVDisplayLink", @"GCD", @"JavaScript",
-            @"Forest", @"BDX", @"BDP", @"main",
+            @"Forest", @"BDX", @"BDP", @"main", @"NSOperation", @"CFNetwork",
+            @"Live", @"Web", @"SQLite", @"WCDB", @"MMKV", @"Heimdallr",
         ];
     });
     for (NSString *prefix in allowPrefixes) {
@@ -198,12 +220,180 @@ static NSString *DKSanitizeThreadName(DKPerfSession *session, const char *raw) {
     }
     NSString *mapped = session.anonNames[name];
     if (!mapped) {
-        mapped = [NSString stringWithFormat:@"thread_%lu", (unsigned long)(session.anonNames.count + 1)];
+        mapped = [NSString stringWithFormat:@"%@_%lu", fallbackPrefix, (unsigned long)(session.anonNames.count + 1)];
         if (session.anonNames.count < 256) {
             session.anonNames[name] = mapped;
         }
     }
     return mapped;
+}
+
+#pragma mark - 安全读取 GCD 队列名（纯 vm_read_overwrite，零裸指针解引用、零 thread_suspend）
+
+static BOOL DKIsPlausibleQueueLabel(const char *buf, size_t maxLen) {
+    if (!buf || buf[0] < 0x21 || buf[0] > 0x7E) return NO;
+    size_t len = 0;
+    BOOL hasAlpha = NO;
+    BOOL hasSep = NO;
+    for (; len < maxLen && buf[len] != '\0'; len++) {
+        unsigned char c = (unsigned char)buf[len];
+        if (c < 0x20 || c > 0x7E) return NO;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) hasAlpha = YES;
+        if (c == '.' || c == '_' || c == '-') hasSep = YES;
+    }
+    return (len >= 4 && len < maxLen && hasAlpha && hasSep);
+}
+
+static void DKSafeReadDispatchQueueLabel(uint64_t dispatchQAddr, char *outBuf, size_t outSize) {
+    if (!outBuf || outSize < 8) return;
+    outBuf[0] = '\0';
+    if (dispatchQAddr == 0 || (dispatchQAddr & 0x7) != 0) return;
+
+    // 1. 通过 vm_read_overwrite 读取 dispatch_queue_t 指针（不直接解引用）
+    uint64_t qPtr = 0;
+    vm_size_t readSize = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)dispatchQAddr, sizeof(qPtr),
+                          (vm_address_t)&qPtr, &readSize) != KERN_SUCCESS ||
+        readSize != sizeof(qPtr)) {
+        return;
+    }
+    // 清除可能的 PAC 高位签名位（低 48 位地址）并校验对齐与合法用户态区间
+    qPtr &= 0x0000FFFFFFFFFFFFULL;
+    if (qPtr < 0x100000000ULL || (qPtr & 0x7) != 0) return;
+
+    // 2. 通过 vm_read_overwrite 读取队列结构体前 128 字节，扫描 dq_label C 字符串指针
+    uint64_t words[16] = {0};
+    readSize = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)qPtr, sizeof(words),
+                          (vm_address_t)words, &readSize) != KERN_SUCCESS ||
+        readSize < 64) {
+        return;
+    }
+
+    // libdispatch 的 dq_label 通常位于偏移 0x38..0x78（word 7..15）
+    for (int i = 5; i < 16; i++) {
+        uint64_t cand = words[i] & 0x0000FFFFFFFFFFFFULL;
+        if (cand < 0x100000000ULL) continue;
+        char strBuf[64];
+        memset(strBuf, 0, sizeof(strBuf));
+        vm_size_t strRead = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)cand, sizeof(strBuf) - 1,
+                              (vm_address_t)strBuf, &strRead) == KERN_SUCCESS &&
+            strRead >= 8) {
+            strBuf[sizeof(strBuf) - 1] = '\0';
+            if (DKIsPlausibleQueueLabel(strBuf, sizeof(strBuf) - 1)) {
+                strlcpy(outBuf, strBuf, outSize);
+                return;
+            }
+        }
+    }
+}
+
+#pragma mark - 60s 低频 VM user_tag 内存归因拆解（vm_region_recurse_64）
+
+static NSString *DKVMUserTagName(unsigned int tag) {
+    switch (tag) {
+        case VM_MEMORY_MALLOC:              return @"MALLOC";
+        case VM_MEMORY_MALLOC_SMALL:        return @"MALLOC_SMALL";
+        case VM_MEMORY_MALLOC_LARGE:        return @"MALLOC_LARGE";
+        case VM_MEMORY_MALLOC_HUGE:         return @"MALLOC_HUGE";
+        case VM_MEMORY_MALLOC_TINY:         return @"MALLOC_TINY";
+        case VM_MEMORY_MALLOC_NANO:         return @"MALLOC_NANO";
+        case VM_MEMORY_MALLOC_MEDIUM:       return @"MALLOC_MEDIUM";
+        case VM_MEMORY_MALLOC_LARGE_REUSABLE: return @"MALLOC_LARGE_REUSABLE";
+        case VM_MEMORY_IOKIT:               return @"IOKIT";
+        case VM_MEMORY_IOSURFACE:           return @"IOSURFACE";
+        case VM_MEMORY_IOACCELERATOR:       return @"IOACCELERATOR";
+        case VM_MEMORY_IMAGEIO:             return @"IMAGEIO";
+        case VM_MEMORY_CGIMAGE:             return @"CGIMAGE";
+        case VM_MEMORY_COREGRAPHICS_DATA:   return @"CG_DATA";
+        case VM_MEMORY_COREGRAPHICS_BACKINGSTORES: return @"CG_BACKING";
+        case VM_MEMORY_COREGRAPHICS_MISC:   return @"CG_MISC";
+        case VM_MEMORY_JAVASCRIPT_CORE:     return @"JSC";
+        case VM_MEMORY_JAVASCRIPT_JIT_EXECUTABLE_ALLOCATOR: return @"JSC_JIT";
+        case VM_MEMORY_SQLITE:              return @"SQLITE";
+        case VM_MEMORY_STACK:               return @"STACK";
+        case VM_MEMORY_DYLIB:               return @"DYLIB";
+        case VM_MEMORY_FOUNDATION:          return @"FOUNDATION";
+        case VM_MEMORY_OBJC_DISPATCHERS:    return @"OBJC";
+        case VM_MEMORY_LAYERKIT:            return @"LAYERKIT";
+        case VM_MEMORY_SHARED_PMAP:         return @"SHARED_PMAP";
+        case VM_MEMORY_UNSHARED_PMAP:       return @"UNSHARED_PMAP";
+        default:
+            if (tag == 76) return @"COREAUDIO";
+            if (tag == 79) return @"COREMEDIA";
+            if (tag == 77) return @"COREUI_IMG";
+            if (tag >= 240 && tag <= 255) return [NSString stringWithFormat:@"APP_TAG_%u", tag];
+            return [NSString stringWithFormat:@"TAG_%u", tag];
+    }
+}
+
+static NSArray<NSDictionary *> *DKCollectVMUserTagTop8(BOOL *partialOut) {
+    uint64_t dirtyByTag[256]    = {0};
+    uint64_t residentByTag[256] = {0};
+    uint32_t regionsByTag[256]  = {0};
+
+    uint64_t startNs = DKMachNowNs();
+    vm_address_t addr = 0;
+    vm_size_t size = 0;
+    natural_t depth = 1;
+    NSUInteger scanned = 0;
+    BOOL partial = NO;
+    uint64_t pageSize = (uint64_t)vm_page_size;
+
+    while (scanned < kDKPerfMaxVMRegions) {
+        if ((scanned & 0x3F) == 0 && (DKMachNowNs() - startNs) >= kDKPerfVMBudgetNs) {
+            partial = YES;
+            break;
+        }
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &addr, &size, &depth,
+                                                (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) break;
+        scanned++;
+
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        unsigned int tag = info.user_tag & 0xFF;
+        uint64_t dirtyB = (uint64_t)(info.pages_dirtied + info.pages_swapped_out) * pageSize;
+        uint64_t resB   = (uint64_t)info.pages_resident * pageSize;
+        dirtyByTag[tag]    += dirtyB;
+        residentByTag[tag] += resB;
+        regionsByTag[tag]  += 1;
+
+        if (size == 0 || addr > UINTPTR_MAX - size) break;
+        addr += size;
+    }
+    if (scanned >= kDKPerfMaxVMRegions) partial = YES;
+    if (partialOut) *partialOut = partial;
+
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    for (unsigned int t = 0; t < 256; t++) {
+        if (dirtyByTag[t] == 0 && residentByTag[t] == 0) continue;
+        [items addObject:@{
+            @"tag": DKVMUserTagName(t),
+            @"dirty_mb": @(round(((double)dirtyByTag[t] / (1024.0 * 1024.0)) * 10.0) / 10.0),
+            @"res_mb": @(round(((double)residentByTag[t] / (1024.0 * 1024.0)) * 10.0) / 10.0),
+            @"regions": @(regionsByTag[t]),
+            @"_sort": @(dirtyByTag[t] > 0 ? dirtyByTag[t] : residentByTag[t]),
+        }];
+    }
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        uint64_t sa = [a[@"_sort"] unsignedLongLongValue], sb = [b[@"_sort"] unsignedLongLongValue];
+        if (sa != sb) return (sa > sb) ? NSOrderedAscending : NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
+    NSMutableArray<NSDictionary *> *top8 = [NSMutableArray arrayWithCapacity:8];
+    for (NSUInteger i = 0; i < MIN((NSUInteger)8, items.count); i++) {
+        NSMutableDictionary *d = [items[i] mutableCopy];
+        [d removeObjectForKey:@"_sort"];
+        [top8 addObject:[d copy]];
+    }
+    return [top8 copy];
 }
 
 #pragma mark - 逐级 O_NOFOLLOW 目录只读快照（仅 Library/alog/default/ready 与 Library/Heimdallr）
@@ -256,11 +446,11 @@ static DKDirStat DKInspectDirBounded(NSString *home, NSArray<NSString *> *compon
             st.subdirs++;
         }
     }
-    closedir(dir); // 同时关闭 dirfd
+    closedir(dir);
     return st;
 }
 
-#pragma mark - 原子安全导出 Documents/DYKillerPerf/perf_report.json（逐级拒绝 symlink + <= 250 KiB）
+#pragma mark - 原子安全导出 Documents/DYKillerPerf/perf_report.json（<= 250 KiB）
 
 static BOOL DKWriteAllFD(int fd, const uint8_t *buf, size_t len) {
     size_t written = 0;
@@ -280,7 +470,6 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
     NSString *home = NSHomeDirectory();
     if (!home.length) return NO;
 
-    // 仅允许 Documents/DYKillerPerf/perf_report.json，逐级拒绝符号链接
     int homeFD = open(home.fileSystemRepresentation, O_RDONLY | O_DIRECTORY);
     if (homeFD < 0) return NO;
 
@@ -296,10 +485,9 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
     close(docsFD);
     if (perfFD < 0) return NO;
 
-    // 构建 schema v1 字典，若超过 250 KiB 依次淘汰最旧细窗 -> 事件 -> 分钟记录并重编码
     NSDictionary * (^buildPayload)(NSArray *, NSArray *, NSArray *) = ^NSDictionary *(NSArray *wins, NSArray *evts, NSArray *mins) {
         return @{
-            @"schema": @1,
+            @"schema": @"1.1",
             @"build": DK_VERSION,
             @"session": session.sessionID ?: @"",
             @"startUTC": session.startUTC ?: @"",
@@ -317,6 +505,8 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
             @"coverage": @{
                 @"alog_sink": DKPrefBool(DKKeyCoolerSilenceLocalLogs) ? @"active" : @"unknown",
                 @"forest_filter": (DKPrefBool(DKKeyCoolerFilterGeckoChannels) || DKPrefBool(DKKeyCoolerFilterGrouponPreload)) ? @"active" : @"unknown",
+                @"forest_hooked_classes": @(DKCoolerForestHookedClassCount()),
+                @"forest_hooked_methods": @(DKCoolerForestHookedMethodCount()),
                 @"heimdallr_subdirs": @"uncovered",
             },
             @"errors": @(session.errorCount),
@@ -357,7 +547,7 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
 
     if (!jsonData || jsonData.length > kDKPerfMaxReportBytes) {
         NSDictionary *fallback = @{
-            @"schema": @1,
+            @"schema": @"1.1",
             @"session": session.sessionID ?: @"",
             @"error": @"report_budget_exceeded",
             @"errors": @(session.errorCount),
@@ -400,7 +590,7 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
     return ok;
 }
 
-#pragma mark - 报警事件记录（同类每分钟合并，保留峰值/首次/末次）
+#pragma mark - 报警事件记录（同类每分钟合并）
 
 static void DKRecordEvent(DKPerfSession *session, NSString *kind, double peakVal, NSDictionary *extra) {
     uint64_t relSec = (DKMachNowNs() - session.startNs) / 1000000000ULL;
@@ -438,7 +628,7 @@ static void DKRecordEvent(DKPerfSession *session, NSString *kind, double peakVal
     }
 }
 
-#pragma mark - 单次低频采样 Tick（仅在串行 utility 队列执行，严禁挂起主线程）
+#pragma mark - 两阶段低耗时 Tick（仅 Top 5 查 pth_name 与安全 dispatch_qaddr）
 
 static void DKRescheduleTimerLocked(DKPerfSession *session, uint64_t delaySec);
 
@@ -452,7 +642,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
         double maxValidInterval = (double)session.intervalSec * 2.5;
         BOOL continuous = session.hasBaseline && (dtSec >= 1.0) && (dtSec <= maxValidInterval);
 
-        // 1. 线程采样：先纯 C 采集，再统一释放全部 Mach port 与 VM，最后才做 ObjC 编码
+        // 1. 线程两阶段采样：Pass 1 仅读 BASIC + IDENTIFIER，Pass 2 仅对 Top 5 读 EXTENDED + 安全队列名
         thread_act_array_t threadList = NULL;
         mach_msg_type_number_t threadCount = 0;
         kern_return_t kr = task_threads(mach_task_self(), &threadList, &threadCount);
@@ -460,14 +650,19 @@ static void DKPerformSampleTick(DKPerfSession *session) {
         DKThreadRawSample *rawSamples = NULL;
         NSUInteger sampledCount = 0;
         BOOL threadPartial = NO;
+        NSUInteger topIdx[5] = {0};
+        NSUInteger topCount = 0;
+        double sumThreadCpuPct = 0.0;
+
+        NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *nextThreadMap = [NSMutableDictionary dictionary];
 
         if (kr == KERN_SUCCESS && threadList != NULL && threadCount > 0) {
-            mach_port_t selfPort = pthread_mach_thread_np(pthread_self()); // 借用端口，不释放
+            mach_port_t selfPort = pthread_mach_thread_np(pthread_self());
             NSUInteger toScan = (threadCount > kDKPerfMaxThreadsPerTick) ? kDKPerfMaxThreadsPerTick : (NSUInteger)threadCount;
             if (threadCount > kDKPerfMaxThreadsPerTick) threadPartial = YES;
 
             rawSamples = (DKThreadRawSample *)calloc(toScan, sizeof(DKThreadRawSample));
-            NSUInteger startIdx = (threadCount > 0) ? (session.threadCursor % threadCount) : 0;
+            NSUInteger startIdx = (session.threadCursor % threadCount);
 
             if (rawSamples) {
                 for (NSUInteger k = 0; k < toScan; k++) {
@@ -494,33 +689,75 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                         continue;
                     }
 
-                    uint64_t nowNs = DKMachNowNs();
-                    DKThreadRawSample *s = &rawSamples[sampledCount++];
+                    NSUInteger sIdx = sampledCount++;
+                    DKThreadRawSample *s = &rawSamples[sIdx];
                     s->tid = idInfo.thread_id;
+                    s->dispatch_qaddr = idInfo.dispatch_qaddr;
                     s->cpu_us = 1000000ULL * ((uint64_t)bi.user_time.seconds + (uint64_t)bi.system_time.seconds)
                               + (uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds;
-                    s->sample_ns = nowNs;
                     s->run_state = bi.run_state;
                     s->suspend_count = bi.suspend_count;
-                    s->cpu_usage_scaled = bi.cpu_usage;
+                    s->list_idx = (mach_msg_type_number_t)idx;
                     s->is_self_worker = (th == selfPort);
+                    s->is_main = (session.mainThreadTid != 0 && s->tid == session.mainThreadTid);
+                    s->kern_pct = 100.0 * (double)bi.cpu_usage / (double)TH_USAGE_SCALE;
+                    s->delta_pct = -1.0;
 
-                    // 跨线程名称仅读 THREAD_EXTENDED_INFO.pth_name，绝不调用 pthread_from_mach_thread_np
-                    thread_extended_info_data_t extInfo;
-                    mach_msg_type_number_t extCount = THREAD_EXTENDED_INFO_COUNT;
-                    if (thread_info(th, THREAD_EXTENDED_INFO, (thread_info_t)&extInfo, &extCount) == KERN_SUCCESS &&
-                        extCount >= THREAD_EXTENDED_INFO_COUNT) {
-                        strlcpy(s->raw_name, extInfo.pth_name, sizeof(s->raw_name));
+                    NSNumber *tidKey = @(s->tid);
+                    nextThreadMap[tidKey] = @[ @(s->cpu_us), @(tickStartNs) ];
+                    if (continuous) {
+                        NSArray<NSNumber *> *prev = session.prevThreadMap[tidKey];
+                        if (prev.count == 2) {
+                            uint64_t prevCpu = prev[0].unsignedLongLongValue;
+                            uint64_t prevNs  = prev[1].unsignedLongLongValue;
+                            if (s->cpu_us >= prevCpu && tickStartNs > prevNs) {
+                                double dWallUs = (double)(tickStartNs - prevNs) / 1000.0;
+                                if (dWallUs > 1000.0) {
+                                    s->delta_pct = 100.0 * (double)(s->cpu_us - prevCpu) / dWallUs;
+                                    sumThreadCpuPct += s->delta_pct;
+                                }
+                            }
+                        }
+                    }
+                    s->sort_key = (s->delta_pct >= 0.0) ? s->delta_pct : s->kern_pct;
+
+                    // 在线维护 Top 5 索引（O(5) 无全表排序分配）
+                    if (topCount < 5) {
+                        topIdx[topCount++] = sIdx;
+                    } else {
+                        NSUInteger minPos = 0;
+                        for (NSUInteger m = 1; m < 5; m++) {
+                            if (rawSamples[topIdx[m]].sort_key < rawSamples[topIdx[minPos]].sort_key) minPos = m;
+                        }
+                        if (s->sort_key > rawSamples[topIdx[minPos]].sort_key) {
+                            topIdx[minPos] = sIdx;
+                        }
+                    }
+                }
+
+                // Pass 2：仅对 Top 5 热点线程查 THREAD_EXTENDED_INFO.pth_name 与安全 vm_read_overwrite 队列名
+                for (NSUInteger t = 0; t < topCount; t++) {
+                    DKThreadRawSample *s = &rawSamples[topIdx[t]];
+                    thread_act_t th = threadList[s->list_idx];
+                    if (th != MACH_PORT_NULL) {
+                        thread_extended_info_data_t extInfo;
+                        mach_msg_type_number_t extCount = THREAD_EXTENDED_INFO_COUNT;
+                        if (thread_info(th, THREAD_EXTENDED_INFO, (thread_info_t)&extInfo, &extCount) == KERN_SUCCESS &&
+                            extCount >= THREAD_EXTENDED_INFO_COUNT) {
+                            strlcpy(s->raw_name, extInfo.pth_name, sizeof(s->raw_name));
+                        }
+                    }
+                    if (s->is_main) {
+                        strlcpy(s->queue_label, "com.apple.main-thread", sizeof(s->queue_label));
+                    } else if (s->dispatch_qaddr != 0) {
+                        DKSafeReadDispatchQueueLabel(s->dispatch_qaddr, s->queue_label, sizeof(s->queue_label));
                     }
                 }
             }
-            if (threadPartial) {
-                session.threadCursor = (startIdx + toScan) % threadCount;
-            } else {
-                session.threadCursor = 0;
-            }
 
-            // 统一释放原始 n 个线程端口与 vm 数组（无论取消/失败/截断均必执行）
+            session.threadCursor = threadPartial ? ((startIdx + toScan) % threadCount) : 0;
+
+            // 统一释放原始 n 个线程端口与 vm 数组
             for (mach_msg_type_number_t i = 0; i < threadCount; i++) {
                 if (threadList[i] != MACH_PORT_NULL) {
                     (void)mach_port_deallocate(mach_task_self(), threadList[i]);
@@ -535,98 +772,82 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             }
         }
 
-        // 2. 计算逐线程 ΔCPU 并筛选 Top 5（仅保留本轮存活 tid）
-        NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *nextThreadMap = [NSMutableDictionary dictionaryWithCapacity:sampledCount];
-        NSMutableArray<NSDictionary *> *topCandidates = [NSMutableArray array];
-        double sumThreadCpuPct = 0.0;
-
+        // 2. 更新热点/自旋状态机并组装 Top 5 JSON
         for (NSUInteger i = 0; i < sampledCount; i++) {
             DKThreadRawSample *s = &rawSamples[i];
+            if (s->delta_pct < 0.0 || s->is_self_worker) continue;
             NSNumber *tidKey = @(s->tid);
-            nextThreadMap[tidKey] = @[ @(s->cpu_us), @(s->sample_ns) ];
+            if (s->delta_pct >= 70.0) {
+                NSUInteger hs = [session.hotStreak[tidKey] unsignedIntegerValue] + 1;
+                session.hotStreak[tidKey] = @(hs);
+                session.coolStreak[tidKey] = @0;
+                if (hs >= 3) {
+                    [session.activeHotTids addObject:tidKey];
+                    DKRecordEvent(session, @"hot_thread", s->delta_pct, @{ @"tid": [NSString stringWithFormat:@"%llu", s->tid] });
+                }
+            } else if (s->delta_pct < 40.0) {
+                session.hotStreak[tidKey] = @0;
+                NSUInteger cs = [session.coolStreak[tidKey] unsignedIntegerValue] + 1;
+                session.coolStreak[tidKey] = @(cs);
+                if (cs >= 2) [session.activeHotTids removeObject:tidKey];
+            }
+            if (s->delta_pct >= 90.0 && s->run_state == TH_STATE_RUNNING) {
+                NSUInteger ss = [session.spinStreak[tidKey] unsignedIntegerValue] + 1;
+                session.spinStreak[tidKey] = @(ss);
+                if (ss >= 3) {
+                    DKRecordEvent(session, @"spin_candidate", s->delta_pct, @{ @"tid": [NSString stringWithFormat:@"%llu", s->tid] });
+                }
+            } else {
+                session.spinStreak[tidKey] = @0;
+            }
+        }
 
-            double deltaPct = -1.0;
-            if (continuous) {
-                NSArray<NSNumber *> *prev = session.prevThreadMap[tidKey];
-                if (prev.count == 2) {
-                    uint64_t prevCpu = prev[0].unsignedLongLongValue;
-                    uint64_t prevNs  = prev[1].unsignedLongLongValue;
-                    if (s->cpu_us >= prevCpu && s->sample_ns > prevNs) {
-                        double dWallUs = (double)(s->sample_ns - prevNs) / 1000.0;
-                        if (dWallUs > 1000.0) {
-                            deltaPct = 100.0 * (double)(s->cpu_us - prevCpu) / dWallUs;
-                            sumThreadCpuPct += deltaPct;
-                        }
-                    }
+        // 排序 Top 5 索引（降序）
+        for (NSUInteger a = 0; a < topCount; a++) {
+            for (NSUInteger b = a + 1; b < topCount; b++) {
+                if (rawSamples[topIdx[b]].sort_key > rawSamples[topIdx[a]].sort_key) {
+                    NSUInteger tmp = topIdx[a]; topIdx[a] = topIdx[b]; topIdx[b] = tmp;
                 }
             }
-            double kernPct = 100.0 * (double)s->cpu_usage_scaled / (double)TH_USAGE_SCALE;
-
-            // 持续热点 / 自旋报警状态机
-            if (deltaPct >= 0.0 && !s->is_self_worker) {
-                if (deltaPct >= 70.0) {
-                    NSUInteger hs = [session.hotStreak[tidKey] unsignedIntegerValue] + 1;
-                    session.hotStreak[tidKey] = @(hs);
-                    session.coolStreak[tidKey] = @0;
-                    if (hs >= 3) {
-                        [session.activeHotTids addObject:tidKey];
-                        DKRecordEvent(session, @"hot_thread", deltaPct, @{ @"tid": [NSString stringWithFormat:@"%llu", s->tid] });
-                    }
-                } else if (deltaPct < 40.0) {
-                    session.hotStreak[tidKey] = @0;
-                    NSUInteger cs = [session.coolStreak[tidKey] unsignedIntegerValue] + 1;
-                    session.coolStreak[tidKey] = @(cs);
-                    if (cs >= 2) [session.activeHotTids removeObject:tidKey];
-                }
-                if (deltaPct >= 90.0 && s->run_state == TH_STATE_RUNNING) {
-                    NSUInteger ss = [session.spinStreak[tidKey] unsignedIntegerValue] + 1;
-                    session.spinStreak[tidKey] = @(ss);
-                    if (ss >= 3) {
-                        DKRecordEvent(session, @"spin_candidate", deltaPct, @{ @"tid": [NSString stringWithFormat:@"%llu", s->tid] });
-                    }
-                } else {
-                    session.spinStreak[tidKey] = @0;
-                }
-            }
-
-            double sortKey = (deltaPct >= 0.0) ? deltaPct : kernPct;
-            if (sortKey >= 1.0 || topCandidates.count < 5) {
-                [topCandidates addObject:@{
-                    @"tid": [NSString stringWithFormat:@"%llu", s->tid],
-                    @"name": DKSanitizeThreadName(session, s->raw_name),
-                    @"queue": [NSNull null],
-                    @"cpu_pct": (deltaPct >= 0.0) ? @(round(deltaPct * 10.0) / 10.0) : [NSNull null],
-                    @"kern_pct": @(round(kernPct * 10.0) / 10.0),
-                    @"state": @(s->run_state),
-                    @"self": @(s->is_self_worker),
-                    @"_k": @(sortKey),
-                }];
-            }
+        }
+        NSMutableArray<NSDictionary *> *top5 = [NSMutableArray arrayWithCapacity:topCount];
+        for (NSUInteger t = 0; t < topCount; t++) {
+            DKThreadRawSample *s = &rawSamples[topIdx[t]];
+            NSString *tName = DKSanitizeLabel(session, s->raw_name, @"thread") ?: (s->is_main ? @"main" : @"unknown");
+            NSString *qName = DKSanitizeLabel(session, s->queue_label, @"queue");
+            [top5 addObject:@{
+                @"tid": [NSString stringWithFormat:@"%llu", s->tid],
+                @"is_main": @(s->is_main),
+                @"name": tName,
+                @"queue": qName ?: [NSNull null],
+                @"cpu_pct": (s->delta_pct >= 0.0) ? @(round(s->delta_pct * 10.0) / 10.0) : [NSNull null],
+                @"kern_pct": @(round(s->kern_pct * 10.0) / 10.0),
+                @"state": @(s->run_state),
+                @"self": @(s->is_self_worker),
+            }];
         }
         if (rawSamples) free(rawSamples);
         session.prevThreadMap = nextThreadMap;
 
-        [topCandidates sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            double ka = [a[@"_k"] doubleValue], kb = [b[@"_k"] doubleValue];
-            if (ka != kb) return (ka > kb) ? NSOrderedAscending : NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-        NSMutableArray<NSDictionary *> *top5 = [NSMutableArray arrayWithCapacity:5];
-        for (NSUInteger i = 0; i < MIN((NSUInteger)5, topCandidates.count); i++) {
-            NSMutableDictionary *d = [topCandidates[i] mutableCopy];
-            [d removeObjectForKey:@"_k"];
-            [top5 addObject:[d copy]];
-        }
+        // 3. 进程内存全量拆解（TASK_VM_INFO + os_proc_available_memory）
+        static DKOsProcAvailMemFn availMemFn = NULL;
+        static dispatch_once_t aOnce;
+        dispatch_once(&aOnce, ^{ availMemFn = (DKOsProcAvailMemFn)dlsym(RTLD_DEFAULT, "os_proc_available_memory"); });
 
-        // 3. 进程内存（TASK_VM_INFO）
         task_vm_info_data_t vmInfo;
         mach_msg_type_number_t vmCount = TASK_VM_INFO_COUNT;
-        NSNumber *footprintNum = nil, *compressedNum = nil, *internalNum = nil;
+        NSNumber *footprintNum = nil, *internalNum = nil, *compressedNum = nil;
+        NSNumber *externalNum = nil, *reusableNum = nil, *purgeableNum = nil;
+        NSNumber *availNum = availMemFn ? @((uint64_t)availMemFn()) : nil;
+
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &vmCount) == KERN_SUCCESS) {
             if (vmCount >= TASK_VM_INFO_REV1_COUNT) {
-                footprintNum = @(vmInfo.phys_footprint);
+                footprintNum  = @(vmInfo.phys_footprint);
+                internalNum   = @(vmInfo.internal);
                 compressedNum = @(vmInfo.compressed);
-                internalNum = @(vmInfo.internal);
+                externalNum   = @(vmInfo.external);
+                reusableNum   = @(vmInfo.reusable);
+                purgeableNum  = @(vmInfo.purgeable_volatile_pmap);
             }
         }
 
@@ -695,7 +916,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             session.prevSysNs = curSysNs;
         }
 
-        // 5. Hook 计数器差分（只读，不重置）
+        // 5. Hook 计数器差分
         uint64_t curALog = DKCoolerALogSinkHitCount();
         uint64_t curForest = DKCoolerForestBlockedHitCount();
         uint64_t dALog = (continuous && curALog >= session.prevALogHits) ? (curALog - session.prevALogHits) : 0;
@@ -719,7 +940,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 [session.rollingForest60s addObject:@[ @(nowSec), @(dForest) ]];
             }
             uint64_t f60 = 0;
-            NSMutableArray *kept = [NSMutableArray array];
+            NSMutableArray<NSArray<NSNumber *> *> *kept = [NSMutableArray array];
             for (NSArray<NSNumber *> *pair in session.rollingForest60s) {
                 if (nowSec >= pair[0].unsignedLongLongValue && (nowSec - pair[0].unsignedLongLongValue) <= 60ULL) {
                     [kept addObject:pair];
@@ -732,7 +953,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             }
         }
 
-        // 6. 可选主线程异步心跳（最多 1 个未完成，绝不阻塞）
+        // 6. 异步主线程心跳
         NSNumber *mainPendingMs = nil;
         if (atomic_load_explicit(&gDKMainHBInFlight, memory_order_acquire)) {
             uint64_t sent = atomic_load_explicit(&gDKMainHBSentNs, memory_order_relaxed);
@@ -747,7 +968,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             });
         }
 
-        // 7. 写入细窗环（最近 60 条）
+        // 7. 细窗环写入（附带内存细分字段）
         double effCpu = procCpuPct ? procCpuPct.doubleValue : sumThreadCpuPct;
         session.minCpuSum += effCpu;
         if (effCpu > session.minCpuPeak) session.minCpuPeak = effCpu;
@@ -757,6 +978,12 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             session.minFootprintLast = fp;
             if (fp > session.minFootprintPeak) session.minFootprintPeak = fp;
         }
+        if (internalNum)   session.minInternalLast   = internalNum.unsignedLongLongValue;
+        if (compressedNum) session.minCompressedLast = compressedNum.unsignedLongLongValue;
+        if (externalNum)   session.minExternalLast   = externalNum.unsignedLongLongValue;
+        if (reusableNum)   session.minReusableLast   = reusableNum.unsignedLongLongValue;
+        if (purgeableNum)  session.minPurgeableLast  = purgeableNum.unsignedLongLongValue;
+        if (availNum)      session.minAvailLast      = availNum.unsignedLongLongValue;
 
         NSDictionary *win = @{
             @"rel_s": @((tickStartNs - session.startNs) / 1000000000ULL),
@@ -764,6 +991,12 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             @"partial": @(threadPartial),
             @"proc_cpu": procCpuPct ?: [NSNull null],
             @"footprint": footprintNum ?: [NSNull null],
+            @"internal": internalNum ?: [NSNull null],
+            @"compressed": compressedNum ?: [NSNull null],
+            @"external": externalNum ?: [NSNull null],
+            @"reusable": reusableNum ?: [NSNull null],
+            @"purgeable": purgeableNum ?: [NSNull null],
+            @"avail_mem": availNum ?: [NSNull null],
             @"disk_d": diskDeltaNum ?: [NSNull null],
             @"wkup_d": wkupDeltaNum ?: [NSNull null],
             @"main_pending_ms": mainPendingMs ?: [NSNull null],
@@ -775,11 +1008,14 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             session.droppedCount++;
         }
 
-        // 8. 每 60s 聚合分钟汇总 + 只读检查 ready/Heimdallr + 异步落盘报告
+        // 8. 每 60s 聚合分钟汇总 + 目录快照 + VM user_tag Top 8 拆解 + 落盘
         if ((tickStartNs - session.minuteStartNs) >= 60ULL * 1000000000ULL) {
             NSString *home = NSHomeDirectory();
             DKDirStat readyStat = DKInspectDirBounded(home, @[ @"Library", @"alog", @"default", @"ready" ]);
             DKDirStat hmdStat   = DKInspectDirBounded(home, @[ @"Library", @"Heimdallr" ]);
+
+            BOOL vmPartial = NO;
+            NSArray<NSDictionary *> *vmTop8 = DKCollectVMUserTagTop8(&vmPartial);
 
             NSNumber *readyBytesD = nil, *readyFilesD = nil;
             if (readyStat.valid && !readyStat.partial && session.prevReadyStat.valid && !session.prevReadyStat.partial) {
@@ -801,6 +1037,14 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 @"cpu_peak": @(round(session.minCpuPeak * 10.0) / 10.0),
                 @"mem_last": @(session.minFootprintLast),
                 @"mem_peak": @(session.minFootprintPeak),
+                @"mem_internal": @(session.minInternalLast),
+                @"mem_compressed": @(session.minCompressedLast),
+                @"mem_external": @(session.minExternalLast),
+                @"mem_reusable": @(session.minReusableLast),
+                @"mem_purgeable": @(session.minPurgeableLast),
+                @"mem_avail": @(session.minAvailLast),
+                @"mem_tags": vmTop8 ?: @[],
+                @"mem_tags_partial": @(vmPartial),
                 @"disk_d": @(session.minDiskDelta),
                 @"wkup_d": @(session.minWkupDelta),
                 @"alog_d": @(session.minALogDelta),
@@ -817,7 +1061,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 session.droppedCount++;
             }
 
-            // 5 分钟内存增长报警：净增 >= 64 MiB 且至少 4 个分钟点上升
+            // 5 分钟内存增长报警（附带当刻 VM user_tag Top 8）
             if (session.minutes.count >= 5) {
                 NSUInteger cnt = session.minutes.count;
                 uint64_t m0 = [session.minutes[cnt - 5][@"mem_last"] unsignedLongLongValue];
@@ -829,7 +1073,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                     if (curM > prevM) rising++;
                 }
                 if (m4 > m0 && (m4 - m0) >= 64ULL * 1024ULL * 1024ULL && rising >= 4) {
-                    DKRecordEvent(session, @"memory_growth", (double)(m4 - m0), nil);
+                    DKRecordEvent(session, @"memory_growth", (double)(m4 - m0), @{ @"mem_tags": vmTop8 ?: @[] });
                 }
             }
 
@@ -863,7 +1107,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
     }
 }
 
-#pragma mark - 定时器与前后台生命周期管理（严格单会话、无跨后台假峰）
+#pragma mark - 定时器与前后台生命周期管理
 
 static void DKCancelTimerLocked(void) {
     if (gDKPerfTimer) {
@@ -905,6 +1149,10 @@ static void DKStartProfilerOnMain(void) {
     if (atomic_load_explicit(&gDKPerfStopping, memory_order_acquire)) return;
     if (atomic_load_explicit(&gDKPerfEnabled, memory_order_acquire)) return;
 
+    // 在主线程一次性获取主线程 tid（供 is_main 精确标记）
+    uint64_t mainTid = 0;
+    (void)pthread_threadid_np(NULL, &mainTid);
+
     uint64_t gen = atomic_fetch_add_explicit(&gDKPerfGen, 1, memory_order_acq_rel) + 1;
     atomic_store_explicit(&gDKPerfEnabled, true, memory_order_release);
     atomic_store_explicit(&gDKPerfResigned, false, memory_order_release);
@@ -915,7 +1163,7 @@ static void DKStartProfilerOnMain(void) {
         gDKPerfQueue = dispatch_queue_create("com.dykiller.cooler.perf", attr);
     }
 
-    DKPerfSession *session = [[DKPerfSession alloc] initWithGeneration:gen];
+    DKPerfSession *session = [[DKPerfSession alloc] initWithGeneration:gen mainTid:mainTid];
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     gDKObsActive = [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                                    object:nil
@@ -935,7 +1183,6 @@ static void DKStartProfilerOnMain(void) {
                                    object:nil
                                     queue:nil
                                usingBlock:^(__unused NSNotification *note) {
-        // 失活立即置取消标志、作废主线程心跳、丢弃跨后台基线并取消 timer（无后台保活）
         atomic_store_explicit(&gDKPerfResigned, true, memory_order_release);
         atomic_store_explicit(&gDKMainHBInFlight, false, memory_order_release);
         if (!gDKPerfQueue) return;
@@ -964,7 +1211,6 @@ static void DKStopProfilerOnMain(BOOL shouldExport, void (^completion)(NSString 
         return;
     }
 
-    // 先失效旧代并移除观察者
     atomic_fetch_add_explicit(&gDKPerfGen, 1, memory_order_acq_rel);
     atomic_store_explicit(&gDKPerfEnabled, false, memory_order_release);
     atomic_store_explicit(&gDKPerfResigned, true, memory_order_release);
@@ -1003,7 +1249,7 @@ static void DKStopProfilerOnMain(BOOL shouldExport, void (^completion)(NSString 
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            gDKPerfQueue = nil; // OFF 稳态释放串行队列
+            gDKPerfQueue = nil;
             atomic_store_explicit(&gDKPerfStopping, false, memory_order_release);
             if (completion) completion(path, summary);
         });

@@ -24,6 +24,16 @@
 static atomic_bool gDKFilterJunkEnabled = false;
 static atomic_bool gDKFilterGrouponEnabled = false;
 static atomic_uint_fast64_t gDKCoolerForestBlockedCount = 0;
+static atomic_uint_fast32_t gDKCoolerForestHookedClasses = 0;
+static atomic_uint_fast32_t gDKCoolerForestHookedMethods = 0;
+
+uint32_t DKCoolerForestHookedClassCount(void) {
+    return (uint32_t)atomic_load_explicit(&gDKCoolerForestHookedClasses, memory_order_relaxed);
+}
+
+uint32_t DKCoolerForestHookedMethodCount(void) {
+    return (uint32_t)atomic_load_explicit(&gDKCoolerForestHookedMethods, memory_order_relaxed);
+}
 
 static void DKInstallForestAndGeckoHooksOnce(void);
 
@@ -536,6 +546,7 @@ static void DKInstallForestAndGeckoHooksOnce(void) {
         if (!classes) return;
 
         NSUInteger forestHooks = 0;
+        NSUInteger forestClasses = 0;
 
         for (unsigned int i = 0; i < classCount; i++) {
             const char *rawName = class_getName(classes[i]);
@@ -549,6 +560,7 @@ static void DKInstallForestAndGeckoHooksOnce(void) {
             if (!isForest) continue;
 
             NSString *clsName = [NSString stringWithUTF8String:rawName];
+            BOOL clsHooked = NO;
             for (int pass = 0; pass < 2; pass++) {
                 BOOL isClassMethod = (pass == 1);
                 Class targetCls = isClassMethod ? object_getClass(classes[i]) : classes[i];
@@ -565,17 +577,22 @@ static void DKInstallForestAndGeckoHooksOnce(void) {
                         !DKCoolerIsReadOnlyPreloadGetter(selName)) {
                         if (DKCoolerHookBackgroundPreloadVoid(mod, clsName, sel, isClassMethod)) {
                             forestHooks++;
+                            clsHooked = YES;
                         }
                     }
                 }
                 free(methods);
             }
+            if (clsHooked) forestClasses++;
         }
         free(classes);
 
+        atomic_store_explicit(&gDKCoolerForestHookedClasses, (uint32_t)forestClasses, memory_order_relaxed);
+        atomic_store_explicit(&gDKCoolerForestHookedMethods, (uint32_t)forestHooks, memory_order_relaxed);
+
         if (forestHooks > 0) {
-            DKCoolerRecordNote(mod, [NSString stringWithFormat:@"单次扫描命中 Forest/BDXRL 无回调后台预载 %lu 个方法（IESGurd 前台同步已全放行）",
-                                     (unsigned long)forestHooks]);
+            DKCoolerRecordNote(mod, [NSString stringWithFormat:@"单次扫描命中 Forest/BDXRL %lu 类 / %lu 个无回调后台预载方法（IESGurd 前台同步已全放行）",
+                                     (unsigned long)forestClasses, (unsigned long)forestHooks]);
         }
     });
 }

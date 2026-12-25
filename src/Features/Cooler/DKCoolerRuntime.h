@@ -70,6 +70,10 @@ uint64_t DKCoolerALogSinkHitCount(void);
 /// 获取 Forest / Gecko 拦截的非核心资源请求/频道次数。
 uint64_t DKCoolerForestBlockedHitCount(void);
 
+/// 获取 M4 实际 Hook 到的 Forest/BDXRL 类数与方法数（供 M7 coverage 诊断）。
+uint32_t DKCoolerForestHookedClassCount(void);
+uint32_t DKCoolerForestHookedMethodCount(void);
+
 /// 判断目标字符串是否命中纯非核心杂项黑名单（不含团购/收银台，供 M4 与 M6 共用）。
 BOOL DKCoolerIsNonCoreJunkTarget(NSString *target);
 
