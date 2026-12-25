@@ -36,8 +36,8 @@ for path, text in sources.items():
         registrations.extend(re.findall(r'@"key":\s*(DKKey\w+)', text))
     if name.as_posix() == "src/Features/Interaction/DKInteractionIconRules.m":
         registrations.extend(dict.fromkeys(re.findall(r"\b(DKKeyInteraction\w+)\b", text)))
-    if name.as_posix() == "src/Features/PlaybackClean/DKPlaybackCatalog.m":
-        m = re.search(r"DKPlaybackCatalogPageKey\([^)]*\)\s*\{([^}]*)\}", text)
+    if name.as_posix() == "src/Features/PlaybackClean/DKPlaybackCatalogSettings.xm":
+        m = re.search(r"DKCatalogPageKey\([^)]*\)\s*\{([^}]*)\}", text)
         if m:
             registrations.extend(re.findall(r"\b(DKKey\w+)\b", m.group(1)))
     for include in re.findall(r'#(?:import|include) "([^"]+)"', text):

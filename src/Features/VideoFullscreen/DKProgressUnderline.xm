@@ -5,12 +5,40 @@
 #import "DKKeys.h"
 #import "DKSettings.h"
 #import "DKUtils.h"
+#import "DKPlaybackOverlay.h"
 #import "DKViewAdjust.h"
 #import <objc/runtime.h>
 
 static NSHashTable<AWEDProgressStateChangeContainer *> *gDKUnderlineStates;
 static NSHashTable<AWEDProgressFeedContainer *> *gDKUnderlineFeeds;
 static NSHashTable<UIView *> *gDKUnderlineViews;
+static NSMapTable<UIView *, UIView *> *gDKPureUnderlines;
+
+static UIView *DKPureProgressUnderline(UIView *container) {
+    Class sliderClass = NSClassFromString(@"AWEFeedProgressSlider");
+    Class coreClass = NSClassFromString(@"AWEDProgressCoreContainer");
+    for (UIView *view in container.subviews) {
+        if (![view isKindOfClass:sliderClass]) continue;
+        AWEDProgressCoreContainer *core = (id)[(AWEFeedProgressSlider *)view progressSliderDelegate];
+        if (![core isKindOfClass:coreClass] || ![core respondsToSelector:@selector(stateChangeContainer)]) continue;
+        AWEDProgressStateChangeContainer *state = [core stateChangeContainer];
+        if (![state respondsToSelector:@selector(progressSliderUnderView)]) continue;
+        UIView *underline = [state progressSliderUnderView];
+        if (underline.superview == container) return underline;
+    }
+    return nil;
+}
+
+void DKProgressUnderlineLayoutPureContainer(UIView *container) {
+    UIView *previous = [gDKPureUnderlines objectForKey:container];
+    UIView *underline = DKPlaybackOverlayIsPureControl(container) ? DKPureProgressUnderline(container) : nil;
+    if (previous != underline) {
+        DKAdjustClearBackground(previous, NO);
+        if (underline) [gDKPureUnderlines setObject:underline forKey:container];
+        else [gDKPureUnderlines removeObjectForKey:container];
+    }
+    DKAdjustClearBackground(underline, DKVideoFullscreenOn());
+}
 
 static char kDKProgressOpacityKey;
 
@@ -57,6 +85,9 @@ void DKProgressUnderlineRefresh(void) {
     }
     for (AWEDProgressStateChangeContainer *state in gDKUnderlineStates.allObjects) {
         [state updateProgressSliderUnderView];
+    }
+    for (UIView *container in gDKPureUnderlines.keyEnumerator.allObjects) {
+        DKProgressUnderlineLayoutPureContainer(container);
     }
 }
 
@@ -107,6 +138,7 @@ void DKProgressUnderlineRefresh(void) {
 #pragma mark - 设置项注册
 
 %ctor {
+    gDKPureUnderlines = [NSMapTable weakToWeakObjectsMapTable];
     Class feed = NSClassFromString(@"AWEDProgressFeedContainer");
     if ([feed instancesRespondToSelector:@selector(progressSliderUnderView)]) {
         gDKUnderlineFeeds = [NSHashTable weakObjectsHashTable];

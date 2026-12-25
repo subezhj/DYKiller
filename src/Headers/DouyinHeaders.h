@@ -11,6 +11,10 @@
 
 @end
 
+// 直播布局引擎的栈；直播预览卡左下信息列是其中一列，行为 IESLiveLayoutContainerView 包一层元素视图。
+@interface IESLiveStackView : UIStackView
+@end
+
 @interface AWEFeedVideoButton : UIButton
 @property (nonatomic, copy) NSString *imageNameString;
 @property (nonatomic, readonly, strong) UIImageView *buttonImageView;
@@ -41,6 +45,36 @@
 @end
 
 @interface AWEPlayInteractionFollowPromptView : UIView
+@end
+
+@interface AWEButton : UIButton
+@end
+
+@class AWEPlayInteractionUserAvatarContext;
+
+// 头像子控制器的激活信息：outerRingPriority 为正即外环来源（直播、限时日常、头像装扮等）。
+// 控制器生成信息时按资格写 canShow，分发器按优先级只留一个外环赢家，落选者写 NO。
+@interface AWEPlayInteractionUserAvatarActivateInfo : NSObject
+@property (nonatomic, assign) BOOL canShow;
+@property (nonatomic, assign) unsigned long long outerRingPriority;
+@end
+
+// 头像子控制器（主体、直播、限时日常、头像装扮等）的公共协议；分发器为每个控制器生成并保存激活信息。
+@protocol AWEPlayInteractionUserAvatarControllerLifeCycleProtocol <NSObject>
+@property (nonatomic, strong) AWEPlayInteractionUserAvatarActivateInfo *activateInfo;
+@end
+
+@interface AWEPlayInteractionUserAvatarControllerDispatcherManager : NSObject
+@property (nonatomic, strong) NSArray<id<AWEPlayInteractionUserAvatarControllerLifeCycleProtocol>> *controllerArray;
+@end
+
+// 右侧头像元素：layoutElementView 重新生成全部子控制器的激活信息并向有资格者派发布局；
+// updateAvatarMarkView 先按当前信息认出外环旧赢家，再重新生成外环信息，赢家变化时 reset 旧赢家、布局新赢家。
+@interface AWEPlayInteractionUserAvatarOptElementElement : NSObject
+@property (nonatomic, strong) AWEPlayInteractionUserAvatarControllerDispatcherManager *dispatchManager;
+@property (nonatomic, strong) AWEPlayInteractionUserAvatarContext *userAvatarContext;
+- (void)layoutElementView;
+- (void)updateAvatarMarkView;
 @end
 
 #pragma mark - 播放页精简用到的类
@@ -107,7 +141,9 @@
 // 详情页底栏协调器：按当前作品选中并挂载底栏控制器；setBottomBarHidden: 写入当前底栏视图的 hidden。
 // bottomBarBackgroundView 是垫在底栏下方的整块底色，updateBottomBarBackgroundViewWithBottomBarView: 写入其颜色；
 // 作为整块底色启用时 awe_basicFrameFillBackgroundView 返回该视图（否则为 nil），
-// 其 alpha 只在配置底色与 updateBottomBarAlpha: 时同步为当前底栏视图的 alpha。
+// 配置底色与 updateBottomBarAlpha: 时其 alpha 同步为当前底栏视图的 alpha。
+// awe_shouldApplyBasicFadeForController: 为真时启用基础淡入：翻页后与按作品更新时把底栏和整块底色的 alpha
+// 直接写为目标值，updateBottomBarAlpha: 不再转发给底栏控制器。
 @interface AWEAwemeDetailBottomBarCoordinator : NSObject
 @property (nonatomic, strong) NSObject<AWEAwemeDetailBottomBarController> *activeBottomBarController;
 @property (nonatomic, strong) UIView *bottomBarBackgroundView;
@@ -115,6 +151,7 @@
 - (void)updateBottomBarWithAweme:(id)aweme updateTiming:(long long)timing;
 - (void)updateBottomBarBackgroundViewWithBottomBarView:(UIView *)bottomBarView;
 - (UIView *)awe_basicFrameFillBackgroundView;
+- (BOOL)awe_shouldApplyBasicFadeForController:(NSObject<AWEAwemeDetailBottomBarController> *)controller;
 @end
 
 @interface AWEImBottomInputViewBarController : NSObject             // 私信来源详情页的快捷回复底栏控制器
@@ -158,6 +195,31 @@
 
 @interface AWEFeedCellViewController : UIViewController
 - (void)setModel:(id)model;
+@end
+
+@interface AWEInteractionHashtagStickerModel : NSObject
+@property (nonatomic, assign) long long type;
+@end
+
+@interface AWEAwemeModel (DKTopicSticker)
+@property (nonatomic, copy) NSArray *interactionStickers;
+@end
+
+@interface AWENewHashtagStickerDisplayHandler : NSObject
++ (BOOL)canDisplaySticker:(id)sticker;
+@end
+
+@interface AWEFeedStickerDisplayManager : NSObject
+@property (nonatomic, strong) NSMutableArray *handlers;
+@property (nonatomic, strong) AWEAwemeModel *model;
+@property (nonatomic, strong) id itemModel;
+@property (nonatomic, strong) UIView *stickerContainer;
+@property (nonatomic, assign) BOOL isShowingStickers;
+@property (nonatomic, assign) BOOL isPureMode;
+- (void)configHandlers;
+- (void)configAllHandlersData;
+- (void)displayStickers;
+- (void)removeAllStickers;
 @end
 
 // 视频+交互合并容器。其 .view 用于视频容器布局调整。
@@ -226,6 +288,9 @@
 @property (nonatomic, readonly, strong) UIView *bottomContainerView;
 - (void)performCommentAction;
 - (BOOL)isCommentVCShowing;
+- (BOOL)pureMode;
+- (void)setPureMode:(BOOL)pureMode;
+- (void)setPureMode:(BOOL)pureMode animateDuration:(double)duration;
 - (void)onPlayer:(id)player didDoubleClick:(id)event;
 - (void)onVideoPlayerViewDoubleClicked:(id)event;
 @end
@@ -597,6 +662,19 @@
 - (BOOL)updateNowPlayingInfoWhenResiginActive;
 @end
 
+// 正在播放中心：同一时刻只有一个播放方登记，登记方提供播放信息并接收远程命令；注销时清空信息与命令。
+@interface AWENowPlayingInfoCenter : NSObject
++ (instancetype)defaultCenter;
+@property (nonatomic, weak) id playingPlayer;
+- (void)resignPlayingPlayer:(id)player;
+@end
+
+// 连接耳机或蓝牙输出时，视频开播经 setupPlayingPlayer 向正在播放中心登记，供耳机按键控制播放。
+@interface AWEPlayVideoForegroundRemoteControlManager : NSObject
++ (instancetype)sharedInstance;
+- (void)setupPlayingPlayer;
+@end
+
 // 关联视频与同体系中长视频详情的原生双击入口。
 @interface AWERelatedVideoVideoPlayerViewController : UIViewController
 - (void)handleDoubleTap:(id)gesture;
@@ -879,6 +957,8 @@
 // 头像下方「私信」图标的控制器。shouldShowSendMessageView: 决定是否显示，sendMessageView 内含阴影与图标。
 @interface AWEPlayInteractionUserAvatarContext : NSObject
 @property (nonatomic, strong, readonly) id model;
+@property (nonatomic, weak, readonly) UIView *avatarPicContainerView;
+@property (nonatomic, weak, readonly) UIButton *avatarPicAvatarButton;
 @end
 
 @interface AWEPlayInteractionUserAvatarSendMsgController : NSObject
@@ -1050,6 +1130,19 @@
 - (double)__bubbleYOrigin;
 @end
 
+// 未读提示的另一实验分组实现，与 AWEIMTopAnchorComponent 二选一：提示视图存于 _tipsContainer，贴聊天页右缘，
+// 从右缘滑入滑出；纵坐标同样取 __bubbleYOrigin，containerRightPadding 是内容右侧留白并计入提示宽度。
+@interface AWEIMAnchorNavigationComponent : AWEIMComponentBase
+- (double)__bubbleYOrigin;
+- (double)containerRightPadding;
+@end
+
+// 未读提示视图：自身图层是 CAShapeLayer，白底来自 fillColor（主题重载时重写），外圈阴影在自身图层上。
+@interface AWEIMAnchorBubbleView : UIView
+@property (nonatomic, readonly) CAShapeLayer *shapeLayer;
+- (void)setFillColor:(UIColor *)color;
+@end
+
 // 消息列表底部「回到最新」圆钮与「N 条新消息」胶囊共用容器：纵坐标按列表高定位（显示 = 高 − 56，收起 = 高）。
 @interface AWEIMBottomNewMessageTipsImageView : UIView
 @end
@@ -1216,8 +1309,15 @@
 @property (nonatomic, strong) UIStackView *subtitleStackView;
 @end
 // 火花：intrinsicContentSize 按 isAnimationPlaying 取提示态或数字态的宽度；该状态只经 setIsAnimationPlaying: 写入。
+// 「领火星」提示开始时，三个提示元素与数字、图标的出现和消失动画一次挂好（绝对 beginTime、完成后不移除），
+// 播放状态在数字重新出现之后才置回。intrinsicContentSizeWithConfig: 按配置给出数字态尺寸。
 @interface AWEIMStreakFlameView : UIView
 @property (nonatomic) BOOL isAnimationPlaying;
+@property (nonatomic, strong) id currentViewConfig;
+@property (nonatomic, strong) UIView *streakTipsLabelBackgroundView;
+@property (nonatomic, strong) UILabel *streakTipsTextLabel;
+@property (nonatomic, strong) UIImageView *streakTipsIconImageView;
++ (CGSize)intrinsicContentSizeWithConfig:(id)config;
 @end
 // 标题头像：p_updateDots 显示在线圆点时给头像内容 contentView 挂 notchLayer 缺口遮罩（为圆点留出外圈），隐藏圆点时摘掉。
 @interface AWEIMMessageListNaviBarTitleAvatarComponent : AWEIMComponentBase
@@ -1261,11 +1361,16 @@
 - (id)delegate;
 @end
 
+// 侧栏菜单条目：旧版顶栏经 delegate（顶栏组件）组装；新版顶栏平台直接把它当条目来源，delegate 为空，
+// moreFuncItemView 即菜单按钮，applyItemDisplayMode: 在按钮挂进当前容器（普通 / 吸顶）后应用外观。
 @interface AWEProfileNavMoreFuncItemController : NSObject
 - (BOOL)canShow;
 - (UIView *)navigationItemView;
 - (AWEProfileContext *)profileContext;
 - (id)delegate;
+- (BOOL)isCurrentUser;
+- (UIButton *)moreFuncItemView;
+- (void)applyItemDisplayMode:(unsigned long long)mode;
 @end
 
 @interface AWEProfileNavSearchItemController : NSObject
@@ -1289,6 +1394,33 @@
 @end
 
 @interface AWEProfileNavigationContainerView : UIView
+@end
+
+// 新版顶栏平台的容器协调器：applyItemLayouts: 按布局计划把条目视图挂进普通与吸顶两个容器并定好位置，
+// 吸顶切换时常驻条目（侧栏菜单）整体迁往当前容器；itemSourceByNavigationType 为 navigationType → 条目来源。
+@interface AWEProfileNavigationPlatformV2ContainerCoordinator : NSObject
+- (void)applyItemLayouts:(NSArray *)itemLayouts;
+- (NSDictionary *)itemSourceByNavigationType;
+@end
+
+// 新版顶栏平台的条目容器（普通、吸顶各一个）：条目视图是直接子视图，空白处的触摸穿透到下层。
+@interface AWEProfileNavigationPlatformV2ContainerView : UIView
+@end
+
+// 抖音主题管理：+isLightTheme 反映抖音当前深浅色（抖音深色主题不改 UIKit 的 userInterfaceStyle）。
+@interface AWEUIThemeManager : NSObject
++ (BOOL)isLightTheme;
+@end
+
+// 抖音主题色：按抖音主题在深浅两色间取值（抖音深色主题不改 UIKit 的 userInterfaceStyle）；
+// 写进视图的颜色属性后，换肤时由抖音重新取色。
+@interface AWEUIDynamicColor : UIColor
++ (instancetype)afd_dynamicColorWithDarkColor:(UIColor *)darkColor lightColor:(UIColor *)lightColor;
+@end
+
+// 抖音动态图标：按当前主题解析实际位图。
+@interface AWEUIDynamicImage : UIImage
+- (UIImage *)image;
 @end
 
 // 头部分区来源：reloadSections 与 updateSections: 都从 sectionViewModelArray 取分区 VM。
@@ -1475,6 +1607,7 @@
 @interface AWEModernLongPressPanelUIConfig : NSObject
 + (UIColor *)cellHighlightedColor;
 + (UIColor *)itemTitleColor;
++ (UIColor *)itemIconColor;            // 菜单图标的主题色，原生行 cell 以它给模板图标着色
 @end
 
 // 抖音列表框架：列表 VM 持有分区 VM，分区 VM 持有本分区的数据模型；评论长按面板基于它。
@@ -1510,7 +1643,8 @@
 - (BOOL)awe_hasPreferredTheme;
 @end
 
-// 抖音现代长按面板的格子：图标在上、文字在下，updateUI: 按菜单项配置。
+// 抖音现代长按面板的格子：图标在上、文字在下，updateUI: 按菜单项配置并先重置图标；
+// 它只自绘 DUX 图标，位图图标（iconImage）留空或原样写入，不随主题着色。
 @interface AWEModernLongPressHorizontalSettingItemCell : UICollectionViewCell
 - (void)updateUI:(id)viewModel;
 - (UIImageView *)buttonIcon;
@@ -1553,6 +1687,40 @@
 - (void)msg_dismissMenu;
 @end
 
+// 私信消息长按面板（全消息类型共用）：bgView 承载卡片底色，triangleView 为外伸指针，bubbleView 裁切菜单与展开表情面板。
+@interface AWEIMEmojiReplyMenuViewContext : NSObject
+@property (nonatomic, assign) BOOL forceLightStyle;
+@end
+
+@interface AWEIMEmoticonReplyPanelView : UIView
+@property (nonatomic, strong) UICollectionView *collectionView;
+@property (nonatomic, strong) UIView *gradientView;
+@end
+
+@interface AWEIMEmoticonReplyPanelCollectionViewCell : UICollectionViewCell
+@property (nonatomic, strong) UIImageView *iconView;
+- (void)configWithViewModel:(id)viewModel;
+@end
+
+// 长按面板操作项：图标先写本地主题图，再写按 forceLightStyle 取的服务端图（light/darkImageURL）。
+@interface AWEIMEmojiReplyMenuViewCell : UICollectionViewCell
+@property (nonatomic, strong) UIImageView *imageView;
+@property (nonatomic, strong) UILabel *textLabel;
+- (void)configWithMenuItem:(AWEIMCustomMenuModel *)menuItem forceLightStyle:(BOOL)forceLightStyle useDimmedSelectionStyle:(BOOL)useDimmedSelectionStyle;
+@end
+
+@interface AWEIMEmojiReplyMenuView : UIView
+@property (nonatomic, strong) UIView *contentView;
+@property (nonatomic, strong) UIView *bubbleView;
+@property (nonatomic, strong) UIView *bgView;
+@property (nonatomic, strong) UIView *triangleView;
+@property (nonatomic, strong) AWEIMEmoticonReplyPanelView *emoticonPanelView;
+@property (nonatomic, strong) AWEIMEmojiReplyMenuViewContext *context;
+- (void)p_showMenuWithContext:(AWEIMEmojiReplyMenuViewContext *)context isNormal:(BOOL)isNormal;
+- (void)addEmoticonPanelView;
+- (void)emoticonPanelViewShow:(BOOL)show animated:(BOOL)animated;
+@end
+
 // 表情面板长按预览：按钮行在 container 底部，各操作按钮叠放、按需显示。
 @interface AWEIMEmoticonPreviewV2 : UIView
 @property (nonatomic, strong) UIView *container;
@@ -1587,6 +1755,7 @@
 @property (nonatomic, strong) UIColor *titleColor;       // 非空时 updateSubviewsColor 按它给标题着色
 @property (nonatomic, assign) NSInteger type;
 @property (nonatomic, copy) NSString *svgIconImageName;
+@property (nonatomic, strong) UIImage *specificIconImage;     // 列表行自定义图标载体，由设置行增强层绘制
 @property (nonatomic, assign) NSInteger cellType;
 @property (nonatomic, assign) NSInteger colorStyle;
 @property (nonatomic, assign) BOOL isEnable;
@@ -1627,11 +1796,19 @@
 @end
 
 // 设置页的行：卡片样式下标题、开关等都在 containerView（即 realContentView）里，项不可用时抖音调暗的也是这一层。
+@interface AWESettingsTableViewCellContainer : UIView
+@property (nonatomic, assign) unsigned long long cornerType; // 卡片圆角：0 无、1 上、2 下、3 上下
+@end
+
 @interface AWESettingsTableViewCell : UITableViewCell
 @property (nonatomic, strong) UIView *lineView;
 @property (nonatomic, strong, readonly) AWESettingItemModel *itemModel;
 @property (nonatomic, strong, readonly) UILabel *titleLabel;
+@property (nonatomic, strong, readonly) UILabel *detailLabel;
 @property (nonatomic, strong, readonly) UIImageView *iconImageView;
+@property (nonatomic, strong, readonly) UIImageView *arrowImageView;
+@property (nonatomic, strong, readonly) UIView *containerView;     // 卡片内容层
+@property (nonatomic, assign) unsigned long long cornerType;       // 卡片圆角：0 无、1 上、2 下、3 上下
 - (void)updateSubviewsAfterLayout;
 - (void)updateSubviewsColor;         // 按 item 与深浅色重配标题、图标、开关颜色
 @end
@@ -1787,6 +1964,60 @@
 @end
 
 @interface AWEShellViewController : UIViewController
+@end
+
+#pragma mark - 倍速与自动连播用到的类
+
+@interface AFDSpeedManager : NSObject                               // 倍速状态；推荐流与详情页各持一份
+@property (nonatomic, assign) double currentSpeed;
+- (double)inheritedSpeedWhenSlideVerticallyWithAweme:(AWEAwemeModel *)aweme referString:(NSString *)referString;
+- (double)inheritedSpeedWhenSlideHorizontallyWithAweme:(AWEAwemeModel *)aweme referString:(NSString *)referString;
+@end
+
+// 播放器的倍速控制器（AWEDPlayerViewController_Merge.dPlayerSpeed）：setPlaybackRate: 下发到播放器，
+// 长按面板选倍速即「setPlaybackRate: + speedManager.currentSpeed」。
+@interface AWEDPlayerSpeedController : NSObject
+@property (nonatomic, strong) AWEAwemeModel *awemeModel;
+- (NSString *)referString;
+- (AFDSpeedManager *)speedManager;
+- (UIView *)view;
+- (AWEPlayInteractionViewController *)interactionController;
+- (UIViewController *)playerViewController;
+- (float)playbackRate;
+- (void)setPlaybackRate:(float)rate;
+- (BOOL)isInLongPressSpeed;
+- (void)setData:(id)data;
+- (BOOL)isPlaying;
+- (void)onPlayerPlay:(id)player ifPlay:(BOOL)play;
+- (void)viewWillAppear;
+- (void)viewWillDisappear;
+@end
+
+@interface AWELongPressPanelSpeedViewModel : AWELongPressPanelBaseViewModel
+- (void)speedControlModelClick:(double)speed;
++ (BOOL)shouldShowSpeedControlWithAwemeModel:(AWEAwemeModel *)aweme referString:(NSString *)referString;
+@end
+
+@interface AWELongPressPaneliPhoneAutoPlayViewModel : AWELongPressPanelBaseViewModel
+- (void)switchDidChange:(id)sender;
+@end
+
+@interface HTSServiceCenter : NSObject
++ (instancetype)defaultCenter;
+- (id)getService:(Class)serviceClass;
+@end
+
+@interface AWEFeedModuleService : NSObject                          // iPhone 自动连播统一入口：KMP 路径下写状态并触发组件首次开启事件，否则回落管理器
+- (BOOL)getFeedIphoneAutoPlayState;
+- (void)setFeedIphoneAutoPlayState:(BOOL)enabled;
+@end
+
+@interface AWEFeedKMPAutoPlayComponent : NSObject                   // 推荐流 KMP 自动连播组件：containerDidLoad 订阅首次开启事件
+- (void)containerDidLoad;
+@end
+
+@interface AWEKMPHostSettingsServiceImpl : NSObject                 // KMP 读宿主下发配置的入口，返回 JSON 字符串
+- (id)getSettingsDictionaryJSONKey:(NSString *)key isAB:(BOOL)isAB default:(id)fallback;
 @end
 
 #endif /* DouyinHeaders_h */

@@ -4,9 +4,10 @@
 
 - [reference/custom-beta153-20261019](https://github.com/subezhj/DYKiller/tree/reference/custom-beta153-20261019)：保留原版本 [`aff2417`](https://github.com/subezhj/DYKiller/commit/aff2417666c3f1e106f3c0eba2609bd688aa8771)，是**尚未合并上游更新的自定义版本**，用于参考和对照。
 - [codex/integrate-upstream-0.6.3](https://github.com/subezhj/DYKiller/tree/codex/integrate-upstream-0.6.3)：整合上游 0.6.3 并保留自定义功能的历史分支，版本号为 `0.6.3-custom1`。
-- [integrate-upstream-0.7.4](https://github.com/subezhj/DYKiller/tree/integrate-upstream-0.7.4)：基于 `codex/integrate-upstream-0.6.3` 继续整合上游 `0.7.4` 并保留自定义功能的分支，版本号为 `0.7.4-custom1`。编译结果请查看 [GitHub Actions](https://github.com/subezhj/DYKiller/actions/workflows/build.yml)，运行效果仍需真机验证。
+- [integrate-upstream-0.7.4](https://github.com/subezhj/DYKiller/tree/integrate-upstream-0.7.4)：基于 `codex/integrate-upstream-0.6.3` 继续整合上游 `0.7.4` 并保留自定义功能的分支，版本号为 `0.7.4-custom1`。
+- 当前分支已合入上游 `0.7.7`（版本号 `0.7.7-custom1`），并新增「降温与减容」独立模块。编译结果请查看 [GitHub Actions](https://github.com/subezhj/DYKiller/actions/workflows/build.yml)，运行效果仍需真机验证。
 
-> DY测试版本 41.3.0
+> DY测试版本 41.5.0
 
 
 ## 现有功能
