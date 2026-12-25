@@ -1,0 +1,132 @@
+// DKCoolerSettings.xm — 降温与减容模块设置项登记（每个子模块独立开关 + 手动保洁 + 运行时诊断）。
+
+#import "DKCoolerRuntime.h"
+#import "DKCoolerStorageCleaner.h"
+#import "DKKeys.h"
+#import "DKSettings.h"
+#import "DKUtils.h"
+#import <UIKit/UIKit.h>
+
+static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, NSString *message) {
+    if (!presenter) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+%ctor {
+    // M1：Pitaya 端侧 AI 熔断
+    DKSettingsRegister(DKKeyCoolerDisablePitaya, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeSwitch(
+            DKKeyCoolerDisablePitaya,
+            @"Pitaya 端侧 AI 熔断",
+            @"空实现 Pitaya 初始化、端侧推理、特征工程（feature_engineering.db）与模型包下载，显著降低连续刷视频 CPU 发热与写盘。"
+        );
+        return DKSettingsNeedsRestart(item);
+    });
+
+    // M2：本地日志、性能采样与埋点静默
+    DKSettingsRegister(DKKeyCoolerSilenceLocalLogs, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeSwitch(
+            DKKeyCoolerSilenceLocalLogs,
+            @"静默本地日志与埋点写盘",
+            @"静默 BDALog/AWEALog 顺序写盘、Heimdallr 高频性能采样与 TTTracker 本地事件入库；保留基础防崩与 MSSDK 风控激活。"
+        );
+        return DKSettingsNeedsRestart(item);
+    });
+
+    // M4：Gecko (IESGurd) 非核心频道精准拦截
+    DKSettingsRegister(DKKeyCoolerFilterGeckoChannels, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeSwitch(
+            DKKeyCoolerFilterGeckoChannels,
+            @"Gecko 非核心频道拦截",
+            @"拦截 IESGurd 同步直播、电商、团购/POI、小说、问卷与小程序频道，完整放行核心 UI、评论、搜索与个人页 Lynx 频道。"
+        );
+        return DKSettingsNeedsRestart(item);
+    });
+
+    // M5：EffectSDK 特效与算法模型下载拦截
+    DKSettingsRegister(DKKeyCoolerBlockEffectSDK, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerBlockEffectSDK,
+            @"EffectSDK 特效下载拦截",
+            @"在特效与端侧算法模型下载入口直接跳过，避免后台静默拉取与解包，与网络层规则形成双保险。"
+        );
+    });
+
+    // M3-1：视频解码硬解优选（避开 ByteVC2 软解）
+    DKSettingsRegister(DKKeyCoolerPreferHardwareDecode, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerPreferHardwareDecode,
+            @"优先硬解（避开 ByteVC2 软解）",
+            @"选流阶段优先 H.264 / HEVC(ByteVC1) 硬件解码，避开高发热的 ByteVC2 软解；若视频无备用流则自动兜底放行，不黑屏。"
+        );
+    });
+
+    // M3-2：限制视频预加载队列深度
+    DKSettingsRegister(DKKeyCoolerLimitPreload, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerLimitPreload,
+            @"限制视频预加载队列",
+            @"收窄滑动时的并发视频预加载队列深度，降低后台解码与磁盘读写发热。"
+        );
+    });
+
+    // M3-3：预加载队列深度档位（依赖 DKKeyCoolerLimitPreload）
+    DKSettingsRegister(DKKeyCoolerPreloadDepth, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeChoiceWithDefault(
+            DKKeyCoolerPreloadDepth,
+            @"预加载队列深度",
+            @[ @"仅预载 1 条（推荐）", @"最多预载 2 条（均衡）", @"暂停后台预载（0 条）" ],
+            0
+        );
+        return DKSettingsWithInfo(item, @"「仅预载 1 条」在省电降温与切视频流畅度之间最均衡；网络较慢时可选 2 条。");
+    });
+
+    // M6-1：退后台安全保洁（24h 冷却，永久跳过草稿/登录态/IM）
+    DKSettingsRegister(DKKeyCoolerAutoCleanStorage, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerAutoCleanStorage,
+            @"退后台自动安全保洁",
+            @"每 24 小时最多自动执行一次：清空 Pitaya/日志/特效缓存、按 LRU 限容播放与图片缓存、裁剪膨胀 MMKV；永久跳过未发布草稿（kAWEPublishLocalVideoStorageFolder）、登录态与 IM。"
+        );
+    });
+
+    // M6-2：立即执行安全保洁
+    DKSettingsRegister(DKKeyCoolerCleanNow, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerCleanNow,
+            @"立即执行安全保洁",
+            DKCoolerLastCleanSummary(),
+            ^(AWESettingItemModel *row, UIViewController *presenter) {
+                __weak AWESettingItemModel *weakRow = row;
+                __weak UIViewController *weakPresenter = presenter;
+                DKCoolerRunStorageCleanNow(^(__unused unsigned long long freedBytes, NSString *summary) {
+                    weakRow.detail = summary;
+                    DKSettingsReloadCurrentPage();
+                    DKCoolerPresentAlert(weakPresenter, @"安全保洁完成",
+                        [NSString stringWithFormat:@"%@\n\n已永久跳过未发布草稿、登录鉴权态与 IM 数据。", summary]);
+                });
+            }
+        );
+        return DKSettingsWithoutBackup(item);
+    });
+
+    // 诊断：查看运行时 Hook 命中状态
+    DKSettingsRegister(DKKeyCoolerRuntimeStatus, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerRuntimeStatus,
+            @"查看降温模块命中状态",
+            @"诊断",
+            ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
+                NSString *summary = [NSString stringWithFormat:@"最近保洁：%@\n\n%@",
+                                     DKCoolerLastCleanSummary(),
+                                     DKCoolerDiagnosticSummary()];
+                DKCoolerPresentAlert(presenter, @"降温与减容 · 运行时命中", summary);
+            }
+        );
+        return DKSettingsWithoutBackup(item);
+    });
+}

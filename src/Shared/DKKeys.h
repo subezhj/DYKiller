@@ -598,6 +598,26 @@ static NSString *const DKKeyProfileSettingsEntryPosition = @"DYKillerProfileSett
 // 入口文字（单选，整数）：0「DYKiller」/ 1「插件设置」。
 static NSString *const DKKeyProfileSettingsEntryName = @"DYKillerProfileSettingsEntryName";
 
+#pragma mark - 功能组：降温与减容 (Cooler)
+
+// M1：Pitaya 端侧 AI 推理与特征库熔断
+static NSString *const DKKeyCoolerDisablePitaya        = @"DYKillerCoolerDisablePitaya";
+// M2：本地日志（BDALog/Heimdallr/TTTracker）写盘静默
+static NSString *const DKKeyCoolerSilenceLocalLogs     = @"DYKillerCoolerSilenceLocalLogs";
+// M3：视频解码优先硬解（避开高发热 ByteVC2 软解，无备用流自动兜底）
+static NSString *const DKKeyCoolerPreferHardwareDecode = @"DYKillerCoolerPreferHardwareDecode";
+// M3：限制视频预加载队列深度开关与档位（0=1条 / 1=2条 / 2=0条）
+static NSString *const DKKeyCoolerLimitPreload         = @"DYKillerCoolerLimitPreload";
+static NSString *const DKKeyCoolerPreloadDepth         = @"DYKillerCoolerPreloadDepth";
+// M4：Gecko (IESGurd) 非核心频道拦截
+static NSString *const DKKeyCoolerFilterGeckoChannels  = @"DYKillerCoolerFilterGeckoChannels";
+// M5：EffectSDK 特效与算法模型下载拦截
+static NSString *const DKKeyCoolerBlockEffectSDK       = @"DYKillerCoolerBlockEffectSDK";
+// M6：退后台安全保洁（24h 冷却，永久保护草稿/登录态/IM）与手动保洁/诊断入口
+static NSString *const DKKeyCoolerAutoCleanStorage     = @"DYKillerCoolerAutoCleanStorage";
+static NSString *const DKKeyCoolerCleanNow             = @"DYKillerCoolerCleanNow";
+static NSString *const DKKeyCoolerRuntimeStatus        = @"DYKillerCoolerRuntimeStatus";
+
 #pragma mark - 功能组：调试工具
 
 static NSString *const DKKeyDebugInspectorEnabled = @"DYKillerDebugInspectorEnabled";

@@ -606,12 +606,32 @@ static NSArray<DKSettingsSection *> *DKBuildMain(void) {
         ]),
     ]);
 
+    DKSettingsPage *cooler = DKNotedPage(@"降温与减容", @"ic_fire_outlined_20", @"DYKillerPageCooler",
+        @"所有子模块均支持独立开关，采用运行时动态查找，找不到目标类时自动跳过。安全保洁永久跳过未发布草稿（kAWEPublishLocalVideoStorageFolder）、登录态与 IM 数据。", @[
+        DKSection(@"端侧 AI 与高频写盘", @[
+            DKRow(DKKeyCoolerDisablePitaya, @"ic_module_outlined_20"),
+            DKRow(DKKeyCoolerSilenceLocalLogs, @"ic_text_outlined_20"),
+            DKRow(DKKeyCoolerFilterGeckoChannels, @"ic_funnel_outlined_20"),
+            DKRow(DKKeyCoolerBlockEffectSDK, @"ic_magic_outlined_20"),
+        ]),
+        DKSection(@"解码与预加载降温", @[
+            DKRow(DKKeyCoolerPreferHardwareDecode, @"ic_fire_outlined_20"),
+            DKRow(DKKeyCoolerLimitPreload, @"ic_speed_outlined_20"),
+            DKRow(DKKeyCoolerPreloadDepth, @"ic_squaresplit_outlined_20"),
+        ]),
+        DKSection(@"沙盒安全保洁与诊断", @[
+            DKRow(DKKeyCoolerAutoCleanStorage, @"ic_trash_outlined_20"),
+            DKRow(DKKeyCoolerCleanNow, @"ic_trash_outlined_20"),
+            DKRow(DKKeyCoolerRuntimeStatus, @"ic_videosearch_outlined_20"),
+        ]),
+    ]);
+
     DKSettingsLink *author = [[DKSettingsLink alloc] initWithTitle:@"作者信息"
                                                                icon:@"ic_personcircleclean_outlined_20"
                                                              action:DKSettingsLinkAuthor];
 
     return @[
-        DKSection(@"功能", @[ interface, appearance, glass, enhance, media, filter, custom ]),
+        DKSection(@"功能", @[ interface, appearance, glass, enhance, media, filter, cooler, custom ]),
         [[DKSettingsSection alloc] initWithHeader:@"DYKiller" footer:kDKDisclaimer
                                              rows:@[ tools, backup, author ]],
     ];
@@ -736,6 +756,7 @@ NSArray<NSString *> *DKSettingsLayoutRequires(NSString *key) {
             DKKeyPublishLocationFixedColor: @[ DKKeyPublishLocationColorEnabled ],
             DKKeyPublishLocationHexColor: @[ DKKeyPublishLocationColorEnabled ],
             DKKeyPublishLocationGradientColors: @[ DKKeyPublishLocationColorEnabled ],
+            DKKeyCoolerPreloadDepth: @[ DKKeyCoolerLimitPreload ],
         };
     });
     return (key ? requires[key] : nil) ?: @[];
