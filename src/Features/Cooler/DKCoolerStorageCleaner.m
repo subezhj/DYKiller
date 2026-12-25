@@ -227,55 +227,21 @@ static unsigned long long DKCoolerPruneBDXBridgeStorage(NSFileManager *fm, NSStr
     NSUserDefaults *suite = [[NSUserDefaults alloc] initWithSuiteName:@"BDXBridgeStorage"];
     if (!suite) return 0;
 
-    // P1-2：仅删除已实证无 TTL 且占 95.8%（2.51 MB）的 confirm_order_direct_show_data*，
-    // 绝不删 poi_content_preload_resource_*、订单首页配置或搜索缓存，保留 AWE_LAST_VIDEO_*。
+    // P1-2：仅通过 cfprefsd（NSUserDefaults suite）删除已实证无 TTL 的 confirm_order_direct_show_data*，
+    // 绝不直接写盘覆盖 plist（避免与宿主/cfprefsd 读改写竞争），完整保留 AWE_LAST_VIDEO_* 与其余键。
+    if (!suite) return 0;
     NSUInteger removedCount = 0;
-    if (suite) {
-        NSDictionary<NSString *, id> *allKeys = [suite dictionaryRepresentation];
-        for (NSString *key in allKeys) {
-            if (DKCoolerCleanShouldAbort()) break;
-            if ([key hasPrefix:@"confirm_order_direct_show_data"]) {
-                [suite removeObjectForKey:key];
-                removedCount++;
-            }
-        }
-        if (removedCount > 0) {
-            [suite synchronize];
+    NSDictionary<NSString *, id> *allKeys = [suite dictionaryRepresentation];
+    for (NSString *key in allKeys) {
+        if (DKCoolerCleanShouldAbort()) break;
+        if ([key hasPrefix:@"confirm_order_direct_show_data"]) {
+            [suite removeObjectForKey:key];
+            removedCount++;
         }
     }
+    if (removedCount == 0) return 0;
 
-    // 兜底：若 BDXBridgeStorage.plist 由宿主直接写盘而非 cfprefsd 托管（suite 未命中或磁盘未缩小），
-    // 直接原子读取并仅移除 confirm_order_direct_show_data* 前缀键后以二进制 plist 原子写回。
-    unsigned long long afterSuiteSize = DKCoolerFileSizeAtPath(fm, plistPath);
-    if (!DKCoolerCleanShouldAbort() && (removedCount == 0 || afterSuiteSize >= beforeSize)) {
-        NSData *raw = [NSData dataWithContentsOfFile:plistPath];
-        if (raw.length > 0) {
-            id obj = [NSPropertyListSerialization propertyListWithData:raw
-                                                               options:NSPropertyListMutableContainersAndLeaves
-                                                                format:NULL
-                                                                 error:nil];
-            if ([obj isKindOfClass:NSMutableDictionary.class]) {
-                NSMutableDictionary *dict = (NSMutableDictionary *)obj;
-                NSMutableArray<NSString *> *toRemove = [NSMutableArray array];
-                for (id k in dict) {
-                    if ([k isKindOfClass:NSString.class] && [(NSString *)k hasPrefix:@"confirm_order_direct_show_data"]) {
-                        [toRemove addObject:(NSString *)k];
-                    }
-                }
-                if (toRemove.count > 0) {
-                    [dict removeObjectsForKeys:toRemove];
-                    NSData *outData = [NSPropertyListSerialization dataWithPropertyList:dict
-                                                                                 format:NSPropertyListBinaryFormat_v1_0
-                                                                                options:0
-                                                                                  error:nil];
-                    if (outData.length > 0) {
-                        [outData writeToFile:plistPath options:NSDataWritingAtomic error:nil];
-                    }
-                }
-            }
-        }
-    }
-
+    [suite synchronize];
     unsigned long long afterSize = DKCoolerFileSizeAtPath(fm, plistPath);
     return (beforeSize > afterSize) ? (beforeSize - afterSize) : 0;
 }

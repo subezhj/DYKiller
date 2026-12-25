@@ -34,7 +34,7 @@ static const NSUInteger kDKPerfMaxEvents           = 64;
 static const NSUInteger kDKPerfMaxDirEntries       = 64;
 static const NSUInteger kDKPerfMaxVMRegions        = 4096;
 static const uint64_t   kDKPerfDirBudgetNs         = 3000000ULL;    // 3 ms
-static const uint64_t   kDKPerfVMBudgetNs          = 8000000ULL;    // 8 ms
+static const uint64_t   kDKPerfVMBudgetNs          = 4000000ULL;    // 每次 tick 4 ms 跨窗续扫预算
 static const uint64_t   kDKPerfTickBudgetUs        = 10000ULL;      // 10 ms
 static const NSUInteger kDKPerfMaxReportBytes      = 250U * 1024U;  // 250 KiB (< 256 KiB)
 static const uint64_t   kDKPerfBaseIntervalSec     = 10ULL;
@@ -67,7 +67,6 @@ static uint64_t DKMachNowNs(void) {
 typedef struct {
     uint64_t tid;
     uint64_t cpu_us;
-    uint64_t dispatch_qaddr;
     double   delta_pct;
     double   kern_pct;
     double   sort_key;
@@ -77,7 +76,6 @@ typedef struct {
     BOOL     is_self_worker;
     BOOL     is_main;
     char     raw_name[64];
-    char     queue_label[64];
 } DKThreadRawSample;
 
 typedef struct {
@@ -113,7 +111,16 @@ typedef struct {
 @property (nonatomic, assign) uint64_t prevALogHits;
 @property (nonatomic, assign) uint64_t prevForestHits;
 
-// 60s 目录与 VM user_tag 采样 + 分钟聚合
+// 跨 tick 续扫 VM user_tag 游标与累加器（仅在 KERN_INVALID_ADDRESS 完整扫完时发布）
+@property (nonatomic, assign) vm_address_t vmScanAddr;
+@property (nonatomic, assign) natural_t vmScanDepth;
+@property (nonatomic, strong) NSMutableData *vmDirtyBuf;
+@property (nonatomic, strong) NSMutableData *vmResidentBuf;
+@property (nonatomic, strong) NSMutableData *vmRegionsBuf;
+@property (nonatomic, copy) NSArray<NSDictionary *> *vmLastCompleteTags;
+@property (nonatomic, assign) uint32_t vmCompletedScans;
+
+// 60s 目录采样 + 分钟聚合
 @property (nonatomic, assign) DKDirStat prevReadyStat;
 @property (nonatomic, assign) DKDirStat prevHmdStat;
 @property (nonatomic, assign) uint64_t minuteStartNs;
@@ -179,6 +186,10 @@ typedef struct {
         _rollingForest60s = [NSMutableArray array];
         _lastEventMinute = [NSMutableDictionary dictionary];
         _anonNames = [NSMutableDictionary dictionary];
+        _vmDirtyBuf = [NSMutableData dataWithLength:256 * sizeof(uint64_t)];
+        _vmResidentBuf = [NSMutableData dataWithLength:256 * sizeof(uint64_t)];
+        _vmRegionsBuf = [NSMutableData dataWithLength:256 * sizeof(uint32_t)];
+        _vmLastCompleteTags = @[];
         _windows = [NSMutableArray array];
         _minutes = [NSMutableArray array];
         _events = [NSMutableArray array];
@@ -228,68 +239,7 @@ static NSString *DKSanitizeLabel(DKPerfSession *session, const char *raw, NSStri
     return mapped;
 }
 
-#pragma mark - 安全读取 GCD 队列名（纯 vm_read_overwrite，零裸指针解引用、零 thread_suspend）
-
-static BOOL DKIsPlausibleQueueLabel(const char *buf, size_t maxLen) {
-    if (!buf || buf[0] < 0x21 || buf[0] > 0x7E) return NO;
-    size_t len = 0;
-    BOOL hasAlpha = NO;
-    BOOL hasSep = NO;
-    for (; len < maxLen && buf[len] != '\0'; len++) {
-        unsigned char c = (unsigned char)buf[len];
-        if (c < 0x20 || c > 0x7E) return NO;
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) hasAlpha = YES;
-        if (c == '.' || c == '_' || c == '-') hasSep = YES;
-    }
-    return (len >= 4 && len < maxLen && hasAlpha && hasSep);
-}
-
-static void DKSafeReadDispatchQueueLabel(uint64_t dispatchQAddr, char *outBuf, size_t outSize) {
-    if (!outBuf || outSize < 8) return;
-    outBuf[0] = '\0';
-    if (dispatchQAddr == 0 || (dispatchQAddr & 0x7) != 0) return;
-
-    // 1. 通过 vm_read_overwrite 读取 dispatch_queue_t 指针（不直接解引用）
-    uint64_t qPtr = 0;
-    vm_size_t readSize = 0;
-    if (vm_read_overwrite(mach_task_self(), (vm_address_t)dispatchQAddr, sizeof(qPtr),
-                          (vm_address_t)&qPtr, &readSize) != KERN_SUCCESS ||
-        readSize != sizeof(qPtr)) {
-        return;
-    }
-    // 清除可能的 PAC 高位签名位（低 48 位地址）并校验对齐与合法用户态区间
-    qPtr &= 0x0000FFFFFFFFFFFFULL;
-    if (qPtr < 0x100000000ULL || (qPtr & 0x7) != 0) return;
-
-    // 2. 通过 vm_read_overwrite 读取队列结构体前 128 字节，扫描 dq_label C 字符串指针
-    uint64_t words[16] = {0};
-    readSize = 0;
-    if (vm_read_overwrite(mach_task_self(), (vm_address_t)qPtr, sizeof(words),
-                          (vm_address_t)words, &readSize) != KERN_SUCCESS ||
-        readSize < 64) {
-        return;
-    }
-
-    // libdispatch 的 dq_label 通常位于偏移 0x38..0x78（word 7..15）
-    for (int i = 5; i < 16; i++) {
-        uint64_t cand = words[i] & 0x0000FFFFFFFFFFFFULL;
-        if (cand < 0x100000000ULL) continue;
-        char strBuf[64];
-        memset(strBuf, 0, sizeof(strBuf));
-        vm_size_t strRead = 0;
-        if (vm_read_overwrite(mach_task_self(), (vm_address_t)cand, sizeof(strBuf) - 1,
-                              (vm_address_t)strBuf, &strRead) == KERN_SUCCESS &&
-            strRead >= 8) {
-            strBuf[sizeof(strBuf) - 1] = '\0';
-            if (DKIsPlausibleQueueLabel(strBuf, sizeof(strBuf) - 1)) {
-                strlcpy(outBuf, strBuf, outSize);
-                return;
-            }
-        }
-    }
-}
-
-#pragma mark - 60s 低频 VM user_tag 内存归因拆解（vm_region_recurse_64）
+#pragma mark - 跨 tick 续扫 VM user_tag 内存归因拆解（vm_region_recurse_64，每 8 次检查预算与取消）
 
 static NSString *DKVMUserTagName(unsigned int tag) {
     switch (tag) {
@@ -328,48 +278,78 @@ static NSString *DKVMUserTagName(unsigned int tag) {
     }
 }
 
-static NSArray<NSDictionary *> *DKCollectVMUserTagTop8(BOOL *partialOut) {
-    uint64_t dirtyByTag[256]    = {0};
-    uint64_t residentByTag[256] = {0};
-    uint32_t regionsByTag[256]  = {0};
+static void DKResetVMScanCursor(DKPerfSession *session) {
+    session.vmScanAddr = 0;
+    session.vmScanDepth = 0;
+    memset(session.vmDirtyBuf.mutableBytes, 0, session.vmDirtyBuf.length);
+    memset(session.vmResidentBuf.mutableBytes, 0, session.vmResidentBuf.length);
+    memset(session.vmRegionsBuf.mutableBytes, 0, session.vmRegionsBuf.length);
+}
+
+static void DKAdvanceVMUserTagScan(DKPerfSession *session) {
+    if (!session || atomic_load_explicit(&gDKPerfResigned, memory_order_acquire)) return;
+
+    uint64_t *dirtyByTag    = (uint64_t *)session.vmDirtyBuf.mutableBytes;
+    uint64_t *residentByTag = (uint64_t *)session.vmResidentBuf.mutableBytes;
+    uint32_t *regionsByTag  = (uint32_t *)session.vmRegionsBuf.mutableBytes;
 
     uint64_t startNs = DKMachNowNs();
-    vm_address_t addr = 0;
+    vm_address_t addr = session.vmScanAddr;
+    natural_t depth = session.vmScanDepth;
     vm_size_t size = 0;
-    natural_t depth = 1;
-    NSUInteger scanned = 0;
-    BOOL partial = NO;
+    NSUInteger step = 0;
     uint64_t pageSize = (uint64_t)vm_page_size;
+    BOOL completed = NO;
 
-    while (scanned < kDKPerfMaxVMRegions) {
-        if ((scanned & 0x3F) == 0 && (DKMachNowNs() - startNs) >= kDKPerfVMBudgetNs) {
-            partial = YES;
-            break;
+    while (step < kDKPerfMaxVMRegions) {
+        if ((step & 0x7) == 0) {
+            if (atomic_load_explicit(&gDKPerfResigned, memory_order_relaxed) ||
+                session.generation != atomic_load_explicit(&gDKPerfGen, memory_order_relaxed)) {
+                DKResetVMScanCursor(session);
+                return;
+            }
+            if ((DKMachNowNs() - startNs) >= kDKPerfVMBudgetNs) {
+                break;
+            }
         }
+
         vm_region_submap_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
         kern_return_t kr = vm_region_recurse_64(mach_task_self(), &addr, &size, &depth,
                                                 (vm_region_recurse_info_t)&info, &count);
-        if (kr != KERN_SUCCESS) break;
-        scanned++;
+        if (kr == KERN_INVALID_ADDRESS) {
+            completed = YES;
+            break;
+        }
+        if (kr != KERN_SUCCESS) {
+            DKResetVMScanCursor(session);
+            return;
+        }
+        step++;
 
         if (info.is_submap) {
             depth++;
             continue;
         }
         unsigned int tag = info.user_tag & 0xFF;
-        uint64_t dirtyB = (uint64_t)(info.pages_dirtied + info.pages_swapped_out) * pageSize;
-        uint64_t resB   = (uint64_t)info.pages_resident * pageSize;
-        dirtyByTag[tag]    += dirtyB;
-        residentByTag[tag] += resB;
+        dirtyByTag[tag]    += (uint64_t)(info.pages_dirtied + info.pages_swapped_out) * pageSize;
+        residentByTag[tag] += (uint64_t)info.pages_resident * pageSize;
         regionsByTag[tag]  += 1;
 
-        if (size == 0 || addr > UINTPTR_MAX - size) break;
+        if (size == 0 || addr > UINTPTR_MAX - size) {
+            completed = YES;
+            break;
+        }
         addr += size;
     }
-    if (scanned >= kDKPerfMaxVMRegions) partial = YES;
-    if (partialOut) *partialOut = partial;
 
+    if (!completed) {
+        session.vmScanAddr = addr;
+        session.vmScanDepth = depth;
+        return;
+    }
+
+    // 仅在完整扫完整个地址空间（KERN_INVALID_ADDRESS）时发布完整 Top 8 mem_tags 并重置游标
     NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
     for (unsigned int t = 0; t < 256; t++) {
         if (dirtyByTag[t] == 0 && residentByTag[t] == 0) continue;
@@ -393,7 +373,9 @@ static NSArray<NSDictionary *> *DKCollectVMUserTagTop8(BOOL *partialOut) {
         [d removeObjectForKey:@"_sort"];
         [top8 addObject:[d copy]];
     }
-    return [top8 copy];
+    session.vmLastCompleteTags = [top8 copy];
+    session.vmCompletedScans += 1;
+    DKResetVMScanCursor(session);
 }
 
 #pragma mark - 逐级 O_NOFOLLOW 目录只读快照（仅 Library/alog/default/ready 与 Library/Heimdallr）
@@ -692,7 +674,6 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                     NSUInteger sIdx = sampledCount++;
                     DKThreadRawSample *s = &rawSamples[sIdx];
                     s->tid = idInfo.thread_id;
-                    s->dispatch_qaddr = idInfo.dispatch_qaddr;
                     s->cpu_us = 1000000ULL * ((uint64_t)bi.user_time.seconds + (uint64_t)bi.system_time.seconds)
                               + (uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds;
                     s->run_state = bi.run_state;
@@ -735,7 +716,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                     }
                 }
 
-                // Pass 2：仅对 Top 5 热点线程查 THREAD_EXTENDED_INFO.pth_name 与安全 vm_read_overwrite 队列名
+                // Pass 2：仅对 Top 5 热点线程查 THREAD_EXTENDED_INFO.pth_name（iOS 27 arm64e 下不探测 libdispatch 私有布局）
                 for (NSUInteger t = 0; t < topCount; t++) {
                     DKThreadRawSample *s = &rawSamples[topIdx[t]];
                     thread_act_t th = threadList[s->list_idx];
@@ -746,11 +727,6 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                             extCount >= THREAD_EXTENDED_INFO_COUNT) {
                             strlcpy(s->raw_name, extInfo.pth_name, sizeof(s->raw_name));
                         }
-                    }
-                    if (s->is_main) {
-                        strlcpy(s->queue_label, "com.apple.main-thread", sizeof(s->queue_label));
-                    } else if (s->dispatch_qaddr != 0) {
-                        DKSafeReadDispatchQueueLabel(s->dispatch_qaddr, s->queue_label, sizeof(s->queue_label));
                     }
                 }
             }
@@ -814,12 +790,12 @@ static void DKPerformSampleTick(DKPerfSession *session) {
         for (NSUInteger t = 0; t < topCount; t++) {
             DKThreadRawSample *s = &rawSamples[topIdx[t]];
             NSString *tName = DKSanitizeLabel(session, s->raw_name, @"thread") ?: (s->is_main ? @"main" : @"unknown");
-            NSString *qName = DKSanitizeLabel(session, s->queue_label, @"queue");
+            id qVal = s->is_main ? @"com.apple.main-thread" : [NSNull null];
             [top5 addObject:@{
                 @"tid": [NSString stringWithFormat:@"%llu", s->tid],
                 @"is_main": @(s->is_main),
                 @"name": tName,
-                @"queue": qName ?: [NSNull null],
+                @"queue": qVal,
                 @"cpu_pct": (s->delta_pct >= 0.0) ? @(round(s->delta_pct * 10.0) / 10.0) : [NSNull null],
                 @"kern_pct": @(round(s->kern_pct * 10.0) / 10.0),
                 @"state": @(s->run_state),
@@ -1008,14 +984,17 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             session.droppedCount++;
         }
 
-        // 8. 每 60s 聚合分钟汇总 + 目录快照 + VM user_tag Top 8 拆解 + 落盘
+        // 7b. 每次 tick 推进跨窗 VM user_tag 续扫（4 ms 预算，扫完整个地址空间才发布完整 mem_tags）
+        DKAdvanceVMUserTagScan(session);
+
+        // 8. 每 60s 聚合分钟汇总 + 目录快照 + 发布最新完整 VM user_tag Top 8 + 落盘
         if ((tickStartNs - session.minuteStartNs) >= 60ULL * 1000000000ULL) {
             NSString *home = NSHomeDirectory();
             DKDirStat readyStat = DKInspectDirBounded(home, @[ @"Library", @"alog", @"default", @"ready" ]);
             DKDirStat hmdStat   = DKInspectDirBounded(home, @[ @"Library", @"Heimdallr" ]);
 
-            BOOL vmPartial = NO;
-            NSArray<NSDictionary *> *vmTop8 = DKCollectVMUserTagTop8(&vmPartial);
+            NSArray<NSDictionary *> *vmTop8 = session.vmLastCompleteTags ?: @[];
+            BOOL vmPartial = (session.vmCompletedScans == 0);
 
             NSNumber *readyBytesD = nil, *readyFilesD = nil;
             if (readyStat.valid && !readyStat.partial && session.prevReadyStat.valid && !session.prevReadyStat.partial) {
@@ -1043,8 +1022,9 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 @"mem_reusable": @(session.minReusableLast),
                 @"mem_purgeable": @(session.minPurgeableLast),
                 @"mem_avail": @(session.minAvailLast),
-                @"mem_tags": vmTop8 ?: @[],
+                @"mem_tags": vmTop8,
                 @"mem_tags_partial": @(vmPartial),
+                @"mem_tags_scans": @(session.vmCompletedScans),
                 @"disk_d": @(session.minDiskDelta),
                 @"wkup_d": @(session.minWkupDelta),
                 @"alog_d": @(session.minALogDelta),
@@ -1191,6 +1171,7 @@ static void DKStartProfilerOnMain(void) {
             if (gDKPerfSession && gDKPerfSession.generation == gen) {
                 gDKPerfSession.hasBaseline = NO;
                 gDKPerfSession.hasPrevRusage = NO;
+                DKResetVMScanCursor(gDKPerfSession);
             }
         });
     }];
