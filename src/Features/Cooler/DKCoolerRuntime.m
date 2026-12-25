@@ -128,39 +128,33 @@ static BOOL DKCoolerInstallVoidNoOp(NSString *module,
     __block IMP origIMP = NULL;
     id block = nil;
 
-    switch (argCount) {
-        case 2:
-            block = ^(id self) {
-                if (shouldBlock && shouldBlock()) return;
-                if (origIMP) ((void (*)(id, SEL))origIMP)(self, selector);
-            };
-            break;
-        case 3:
-            block = ^(id self, id a1) {
-                if (shouldBlock && shouldBlock()) return;
-                if (origIMP) ((void (*)(id, SEL, id))origIMP)(self, selector, a1);
-            };
-            break;
-        case 4:
-            block = ^(id self, id a1, id a2) {
-                if (shouldBlock && shouldBlock()) return;
-                if (origIMP) ((void (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2);
-            };
-            break;
-        case 5:
-            block = ^(id self, id a1, id a2, id a3) {
-                if (shouldBlock && shouldBlock()) return;
-                if (origIMP) ((void (*)(id, SEL, id, id, id))origIMP)(self, selector, a1, a2, a3);
-            };
-            break;
-        case 6:
-            block = ^(id self, id a1, id a2, id a3, id a4) {
-                if (shouldBlock && shouldBlock()) return;
-                if (origIMP) ((void (*)(id, SEL, id, id, id, id))origIMP)(self, selector, a1, a2, a3, a4);
-            };
-            break;
-        default:
-            return NO;
+    if (argCount == 2) {
+        block = ^(id self) {
+            if (shouldBlock && shouldBlock()) return;
+            if (origIMP) ((void (*)(id, SEL))origIMP)(self, selector);
+        };
+    } else if (argCount == 3) {
+        block = ^(id self, id a1) {
+            if (shouldBlock && shouldBlock()) return;
+            if (origIMP) ((void (*)(id, SEL, id))origIMP)(self, selector, a1);
+        };
+    } else if (argCount == 4) {
+        block = ^(id self, id a1, id a2) {
+            if (shouldBlock && shouldBlock()) return;
+            if (origIMP) ((void (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2);
+        };
+    } else if (argCount == 5) {
+        block = ^(id self, id a1, id a2, id a3) {
+            if (shouldBlock && shouldBlock()) return;
+            if (origIMP) ((void (*)(id, SEL, id, id, id))origIMP)(self, selector, a1, a2, a3);
+        };
+    } else if (argCount == 6) {
+        block = ^(id self, id a1, id a2, id a3, id a4) {
+            if (shouldBlock && shouldBlock()) return;
+            if (origIMP) ((void (*)(id, SEL, id, id, id, id))origIMP)(self, selector, a1, a2, a3, a4);
+        };
+    } else {
+        return NO;
     }
 
     return DKCoolerReplaceMethod(module, className, selector, isClassMethod, block, &origIMP);
@@ -198,33 +192,28 @@ static BOOL DKCoolerInstallNilNoOp(NSString *module,
     __block IMP origIMP = NULL;
     id block = nil;
 
-    switch (argCount) {
-        case 2:
-            block = ^id(id self) {
-                if (shouldBlock && shouldBlock()) return nil;
-                return origIMP ? ((id (*)(id, SEL))origIMP)(self, selector) : nil;
-            };
-            break;
-        case 3:
-            block = ^id(id self, id a1) {
-                if (shouldBlock && shouldBlock()) return nil;
-                return origIMP ? ((id (*)(id, SEL, id))origIMP)(self, selector, a1) : nil;
-            };
-            break;
-        case 4:
-            block = ^id(id self, id a1, id a2) {
-                if (shouldBlock && shouldBlock()) return nil;
-                return origIMP ? ((id (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2) : nil;
-            };
-            break;
-        case 5:
-            block = ^id(id self, id a1, id a2, id a3) {
-                if (shouldBlock && shouldBlock()) return nil;
-                return origIMP ? ((id (*)(id, SEL, id, id, id))origIMP)(self, selector, a1, a2, a3) : nil;
-            };
-            break;
-        default:
-            return NO;
+    if (argCount == 2) {
+        block = ^id(id self) {
+            if (shouldBlock && shouldBlock()) return nil;
+            return origIMP ? ((id (*)(id, SEL))origIMP)(self, selector) : nil;
+        };
+    } else if (argCount == 3) {
+        block = ^id(id self, id a1) {
+            if (shouldBlock && shouldBlock()) return nil;
+            return origIMP ? ((id (*)(id, SEL, id))origIMP)(self, selector, a1) : nil;
+        };
+    } else if (argCount == 4) {
+        block = ^id(id self, id a1, id a2) {
+            if (shouldBlock && shouldBlock()) return nil;
+            return origIMP ? ((id (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2) : nil;
+        };
+    } else if (argCount == 5) {
+        block = ^id(id self, id a1, id a2, id a3) {
+            if (shouldBlock && shouldBlock()) return nil;
+            return origIMP ? ((id (*)(id, SEL, id, id, id))origIMP)(self, selector, a1, a2, a3) : nil;
+        };
+    } else {
+        return NO;
     }
 
     return DKCoolerReplaceMethod(module, className, selector, isClassMethod, block, &origIMP);
@@ -263,27 +252,23 @@ static BOOL DKCoolerInstallBoolReturn(NSString *module,
     __block IMP origIMP = NULL;
     id block = nil;
 
-    switch (argCount) {
-        case 2:
-            block = ^BOOL(id self) {
-                if (shouldBlock && shouldBlock()) return fallbackValue;
-                return origIMP ? ((BOOL (*)(id, SEL))origIMP)(self, selector) : fallbackValue;
-            };
-            break;
-        case 3:
-            block = ^BOOL(id self, id a1) {
-                if (shouldBlock && shouldBlock()) return fallbackValue;
-                return origIMP ? ((BOOL (*)(id, SEL, id))origIMP)(self, selector, a1) : fallbackValue;
-            };
-            break;
-        case 4:
-            block = ^BOOL(id self, id a1, id a2) {
-                if (shouldBlock && shouldBlock()) return fallbackValue;
-                return origIMP ? ((BOOL (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2) : fallbackValue;
-            };
-            break;
-        default:
-            return NO;
+    if (argCount == 2) {
+        block = ^BOOL(id self) {
+            if (shouldBlock && shouldBlock()) return fallbackValue;
+            return origIMP ? ((BOOL (*)(id, SEL))origIMP)(self, selector) : fallbackValue;
+        };
+    } else if (argCount == 3) {
+        block = ^BOOL(id self, id a1) {
+            if (shouldBlock && shouldBlock()) return fallbackValue;
+            return origIMP ? ((BOOL (*)(id, SEL, id))origIMP)(self, selector, a1) : fallbackValue;
+        };
+    } else if (argCount == 4) {
+        block = ^BOOL(id self, id a1, id a2) {
+            if (shouldBlock && shouldBlock()) return fallbackValue;
+            return origIMP ? ((BOOL (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2) : fallbackValue;
+        };
+    } else {
+        return NO;
     }
 
     return DKCoolerReplaceMethod(module, className, selector, isClassMethod, block, &origIMP);
