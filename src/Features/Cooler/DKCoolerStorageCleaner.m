@@ -214,6 +214,49 @@ static unsigned long long DKCoolerTrimMMKVFileIfOversized(NSFileManager *fm,
     return freed;
 }
 
+// 精准清理 Library/Preferences/BDXBridgeStorage.plist 中无 TTL 膨胀的营销/下单快照 Key（约 2.55 MB / 97.6%），
+// 经由 NSUserDefaults suite（cfprefsd）原子删除，绝不删除整个 plist，完整保留 AWE_LAST_VIDEO_* 等核心状态。
+static unsigned long long DKCoolerPruneBDXBridgeStorage(NSFileManager *fm, NSString *home) {
+    if (DKCoolerCleanShouldAbort()) return 0;
+    NSString *plistPath = [home stringByAppendingPathComponent:@"Library/Preferences/BDXBridgeStorage.plist"];
+    if (DKCoolerIsProtectedPath(plistPath) || ![fm fileExistsAtPath:plistPath]) return 0;
+
+    unsigned long long beforeSize = DKCoolerFileSizeAtPath(fm, plistPath);
+    if (beforeSize < 128ULL * 1024ULL) return 0; // 小于 128 KB 无需处理
+
+    NSUserDefaults *suite = [[NSUserDefaults alloc] initWithSuiteName:@"BDXBridgeStorage"];
+    if (!suite) return 0;
+
+    static NSArray<NSString *> *prunePrefixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        prunePrefixes = @[
+            @"confirm_order_direct_show_data",
+            @"resource_control_center_config_data_key_order_homepage",
+            @"poi_content_preload_resource_",
+            @"guessSearchWordListCache",
+        ];
+    });
+
+    NSDictionary<NSString *, id> *allKeys = [suite dictionaryRepresentation];
+    NSUInteger removedCount = 0;
+    for (NSString *key in allKeys) {
+        if (DKCoolerCleanShouldAbort()) break;
+        for (NSString *prefix in prunePrefixes) {
+            if ([key hasPrefix:prefix]) {
+                [suite removeObjectForKey:key];
+                removedCount++;
+                break;
+            }
+        }
+    }
+    if (removedCount == 0) return 0;
+
+    [suite synchronize];
+    unsigned long long afterSize = DKCoolerFileSizeAtPath(fm, plistPath);
+    return (beforeSize > afterSize) ? (beforeSize - afterSize) : 0;
+}
+
 static unsigned long long DKCoolerPerformCleanSync(NSString **summaryOut) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *home = NSHomeDirectory();
@@ -261,6 +304,7 @@ static unsigned long long DKCoolerPerformCleanSync(NSString **summaryOut) {
     if (!DKCoolerCleanShouldAbort()) {
         mmkvFreed += DKCoolerTrimMMKVFileIfOversized(fm, mmkvDir, @"annie_redirect", 5ULL * kDKCoolerMB);
         mmkvFreed += DKCoolerTrimMMKVFileIfOversized(fm, mmkvDir, @"BDXPrefetchStorageDomain", 5ULL * kDKCoolerMB);
+        mmkvFreed += DKCoolerPruneBDXBridgeStorage(fm, home);
     }
 
     // 4. 清理 gurd_cache 中已落盘的纯杂项黑名单频道（绝不触碰团购/收银台，父目录仅用 rmdir 删空目录）

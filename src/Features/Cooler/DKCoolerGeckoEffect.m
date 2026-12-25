@@ -219,9 +219,12 @@ static BOOL DKCoolerMatchesNonCoreJunkLower(NSString *lower) {
             @"webcast_",
             @"formatlive",
             @"z_live_lynx_template",
-            // 投屏 / 剪映锚点 / 推广 / 附近钻石入口 / 小说
+            // 投屏 / 剪映锚点 / 推广 / 附近钻石入口 / 免费试用营销 / 小说
             @"screen_cast",
             @"nearby_diamond_entrance",
+            @"nearby_dual",
+            @"anchor_landing_lynx",
+            @"life_mc_lynx_free_samples",
             @"douyin_mp_publish_lynx_store_promotion",
             @"jiangying-anchor",
             @"novel_",

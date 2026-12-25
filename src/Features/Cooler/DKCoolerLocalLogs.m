@@ -191,6 +191,15 @@ static void DKInstallLocalLogsHooksIfNeeded(void) {
         @"HMDBatteryMonitor",
         @"HMDPageLoadMonitor",
         @"HMDNetworkMonitor",
+        // 子 SDK (1792) 额外开启的重度监控模块（保留 Crash / OOM / Protector / SafeMode）
+        @"HMDLeaksFinder",
+        @"HMDMemoryLeakDetector",
+        @"HMDMemoryGraphMonitor",
+        @"HMDMemoryGraphGenerator",
+        @"HMDZombieMonitor",
+        @"HMDZombieTracker",
+        @"HMDImageMonitor",
+        @"HMDImageTracker",
     ];
     NSArray<NSString *> *hmdVoidSels = @[
         @"start",
