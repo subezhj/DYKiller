@@ -32,17 +32,19 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
         AWESettingItemModel *item = DKMakeSwitch(
             DKKeyCoolerSilenceLocalLogs,
             @"静默本地日志与埋点写盘",
-            @"静默 BDALog/AWEALog 顺序写盘、Heimdallr 高频性能采样与 TTTracker 本地事件入库；保留基础防崩与 MSSDK 风控激活。"
+            @"POSIX 层将 /Library/alog/*.alog 归档写盘透明重定向至 /dev/null，并动态静默 BDALog/AWEALog、Heimdallr 高频采样与 TTTracker；保留防崩与 MSSDK 风控激活。"
         );
-        return DKSettingsNeedsRestart(item);
+        return DKSettingsOnChange(item, ^{
+            DKCoolerRefreshLocalLogsFlag();
+        });
     });
 
-    // M4：Gecko (IESGurd) 非核心频道精准拦截
+    // M4：Forest + Gecko (IESGurd) 非核心频道精准拦截
     DKSettingsRegister(DKKeyCoolerFilterGeckoChannels, ^AWESettingItemModel *{
         AWESettingItemModel *item = DKMakeSwitch(
             DKKeyCoolerFilterGeckoChannels,
-            @"Gecko 非核心频道拦截",
-            @"拦截 IESGurd 同步直播、电商、团购/POI、小说、问卷与小程序频道，完整放行核心 UI、评论、搜索与个人页 Lynx 频道。"
+            @"Forest / Gecko 非核心频道拦截",
+            @"动态拦截 IESForest 与 IESGurd 拉取直播、电商/商城、广告弹窗、问卷与小程序频道，完整放行核心 UI、评论、搜索、个人页与团购下单页。"
         );
         return DKSettingsNeedsRestart(item);
     });
@@ -121,9 +123,12 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
             @"查看降温模块命中状态",
             @"诊断",
             ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
-                NSString *summary = [NSString stringWithFormat:@"最近保洁：%@\n\n%@",
-                                     DKCoolerLastCleanSummary(),
-                                     DKCoolerDiagnosticSummary()];
+                NSString *summary = [NSString stringWithFormat:
+                    @"最近保洁：%@\nALog /dev/null 拦截：%llu 次\nForest/Gecko 拦截：%llu 次\n\n%@",
+                    DKCoolerLastCleanSummary(),
+                    (unsigned long long)DKCoolerALogSinkHitCount(),
+                    (unsigned long long)DKCoolerForestBlockedHitCount(),
+                    DKCoolerDiagnosticSummary()];
                 DKCoolerPresentAlert(presenter, @"降温与减容 · 运行时命中", summary);
             }
         );

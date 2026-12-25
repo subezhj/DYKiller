@@ -55,6 +55,18 @@ void DKCoolerRecordNote(NSString *module, NSString *note);
 /// 获取所有降温与减容模块的运行时命中诊断报告。
 NSString *DKCoolerDiagnosticSummary(void);
 
+/// 同步本地日志静默原子标志（供设置开关变更时实时生效）。
+void DKCoolerRefreshLocalLogsFlag(void);
+
+/// 获取 POSIX open/fopen 拦截并重定向至 /dev/null 的 BDALog 写盘次数。
+uint64_t DKCoolerALogSinkHitCount(void);
+
+/// 获取 Forest / Gecko 拦截的非核心资源请求/频道次数。
+uint64_t DKCoolerForestBlockedHitCount(void);
+
+/// 判断 Gecko 频道名或 Forest URL 是否命中非核心黑名单（供 M4 与 M6 共用）。
+BOOL DKCoolerIsBlockedGeckoOrForestTarget(NSString *target);
+
 #ifdef __cplusplus
 }
 #endif

@@ -189,6 +189,7 @@ static unsigned long long DKCoolerPerformCleanSync(NSString **summaryOut) {
         @"Documents/applog.tttracker",
         @"Documents/BDUGLuckyCatPathName",
         @"Documents/shortvideouser/studio_log",
+        @"tmp/CommentLivePhotoConsumeCache",
     ];
     unsigned long long directFreed = 0;
     for (NSString *rel in directClearRelPaths) {
@@ -213,6 +214,22 @@ static unsigned long long DKCoolerPerformCleanSync(NSString **summaryOut) {
     unsigned long long mmkvFreed = 0;
     mmkvFreed += DKCoolerTrimMMKVFileIfOversized(fm, mmkvDir, @"annie_redirect", 5ULL * kDKCoolerMB);
     mmkvFreed += DKCoolerTrimMMKVFileIfOversized(fm, mmkvDir, @"BDXPrefetchStorageDomain", 5ULL * kDKCoolerMB);
+
+    // 4. 顺带清理 gurd_cache 中已落盘的非核心黑名单频道（保留核心 UI/搜索/评论/团购频道）
+    NSString *gurdRoot = [home stringByAppendingPathComponent:@"Library/Application Support/gurd_cache"];
+    NSArray<NSString *> *accessKeys = [fm contentsOfDirectoryAtPath:gurdRoot error:nil];
+    for (NSString *ak in accessKeys) {
+        if ([ak hasPrefix:@"."]) continue;
+        NSString *akDir = [gurdRoot stringByAppendingPathComponent:ak];
+        NSArray<NSString *> *channels = [fm contentsOfDirectoryAtPath:akDir error:nil];
+        for (NSString *ch in channels) {
+            if (!DKCoolerIsBlockedGeckoOrForestTarget(ch)) continue;
+            NSString *chDir = [akDir stringByAppendingPathComponent:ch];
+            if (DKCoolerIsProtectedPath(chDir)) continue;
+            directFreed += DKCoolerClearDirectoryContents(fm, chDir);
+            [fm removeItemAtPath:chDir error:nil];
+        }
+    }
 
     unsigned long long totalFreed = directFreed + lruFreed + mmkvFreed;
     NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
