@@ -80,12 +80,20 @@ static BOOL DKCoolerReplaceMethod(NSString *module,
     const char *typeEncoding = method_getTypeEncoding(method);
     IMP origIMP = method_getImplementation(method);
 
+    // P0-4：必须在发布新 IMP 之前先把 origIMP 写入 *origIMPOut 并加内存屏障，
+    // 防止并发线程在新 IMP 生效瞬间读到 NULL origIMP。
+    if (origIMPOut) {
+        *origIMPOut = origIMP;
+        __sync_synchronize();
+    }
+
     // 若方法继承自父类，优先在当前类添加独立副本，避免误伤无关父类实现。
-    if (class_addMethod(targetCls, selector, newIMP, typeEncoding)) {
-        if (origIMPOut) *origIMPOut = origIMP;
-    } else {
+    if (!class_addMethod(targetCls, selector, newIMP, typeEncoding)) {
         IMP prev = method_setImplementation(method, newIMP);
-        if (origIMPOut) *origIMPOut = prev ?: origIMP;
+        if (origIMPOut && prev && prev != origIMP) {
+            *origIMPOut = prev;
+            __sync_synchronize();
+        }
     }
 
     DKCoolerRecordHit(module ?: @"Cooler", signature);
@@ -109,8 +117,27 @@ BOOL DKCoolerReplaceClassMethod(NSString *module,
     return DKCoolerReplaceMethod(module, className, selector, YES, block, origIMPOut);
 }
 
-// 校验方法所有参数是否均通过 arm64 通用整数寄存器（x2..x5）传递，排除浮点/结构体参数避免 ABI 错位。
-static BOOL DKCoolerMethodArgsAreGPR(Method method) {
+BOOL DKCoolerMethodHasBlockArg(Method method) {
+    if (!method) return NO;
+    unsigned int argCount = method_getNumberOfArguments(method);
+    for (unsigned int i = 2; i < argCount; i++) {
+        char argType[32] = {0};
+        method_getArgumentType(method, i, argType, sizeof(argType));
+        const char *t = argType;
+        while (*t == 'r' || *t == 'n' || *t == 'N' || *t == 'o' || *t == 'O' || *t == 'R' || *t == 'V') {
+            t++;
+        }
+        if (t[0] == '@' && t[1] == '?') {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// 校验方法所有参数是否均通过 arm64 通用整数寄存器（x2..x5）传递，
+// 同时拒绝包含 "@?"（Block 回调）的方法，防止 no-op 吞掉回调引发挂死。
+static BOOL DKCoolerMethodArgsAreGPRNoCallback(Method method) {
+    if (DKCoolerMethodHasBlockArg(method)) return NO;
     unsigned int argCount = method_getNumberOfArguments(method);
     for (unsigned int i = 2; i < argCount; i++) {
         char argType[32] = {0};
@@ -144,7 +171,7 @@ static BOOL DKCoolerInstallVoidNoOp(NSString *module,
     Class cls = NSClassFromString(className);
     if (!cls) return NO;
     Method method = isClassMethod ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector);
-    if (!method || !DKCoolerMethodArgsAreGPR(method)) return NO;
+    if (!method || !DKCoolerMethodArgsAreGPRNoCallback(method)) return NO;
 
     char retType[16] = {0};
     method_getReturnType(method, retType, sizeof(retType));
@@ -208,7 +235,7 @@ static BOOL DKCoolerInstallNilNoOp(NSString *module,
     Class cls = NSClassFromString(className);
     if (!cls) return NO;
     Method method = isClassMethod ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector);
-    if (!method || !DKCoolerMethodArgsAreGPR(method)) return NO;
+    if (!method || !DKCoolerMethodArgsAreGPRNoCallback(method)) return NO;
 
     char retType[16] = {0};
     method_getReturnType(method, retType, sizeof(retType));
@@ -268,7 +295,7 @@ static BOOL DKCoolerInstallBoolReturn(NSString *module,
     Class cls = NSClassFromString(className);
     if (!cls) return NO;
     Method method = isClassMethod ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector);
-    if (!method || !DKCoolerMethodArgsAreGPR(method)) return NO;
+    if (!method || !DKCoolerMethodArgsAreGPRNoCallback(method)) return NO;
 
     char retType[16] = {0};
     method_getReturnType(method, retType, sizeof(retType));

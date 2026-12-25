@@ -1,39 +1,42 @@
-// DKCoolerLocalLogs.m — M2：本地日志（BDALog/AWEALog 原生 C/C++ + ObjC）、Heimdallr 高频性能采样与 TTTracker 埋点落盘静默。
+// DKCoolerLocalLogs.m — M2：本地日志（BDALog 原生 C/C++ /dev/null 写盘静默）、Heimdallr 高频性能采样与 TTTracker 静默。
 //
-// 实测升级（针对 1h 浸泡测试发现的 Library/alog/*/ready/*_BDALog_*.alog.iOS.1128 +11.46 MB/h 写盘）：
-// 1. C/POSIX 层（fishhook open / fopen）：将写入 /Library/alog/ 下的 .alog 归档文件（排除 .mmap2 环形缓冲）
-//    透明重定向至 /dev/null，返回合法 fd，零写盘、零重试、零崩溃。
-// 2. ObjC 层（objc_copyClassList 动态发现）：自动扫描并 Hook 实际加载的 BDALog* / AWEALog* 日志写入与 flush 方法，
-//    从源头省掉日志格式化 CPU 开销。
-//
-// 安全红线：
-// - 严禁触碰 MSSDK / TTInstall 设备激活与风控初始化。
-// - 严禁触碰 Heimdallr 崩溃修复子类（_hmd_subfix_ / HMDCrash*），仅静默高频性能采样与磁盘写盘。
+// 审核加固要点（P0/P1）：
+// 1. fishhook 原始函数指针全部在挂载前经 dlsym(RTLD_DEFAULT, ...) 一次解析为不可变指针，
+//    dk_rebind_symbols 的 replaced 全部传 NULL，杜绝 dyld 镜像加载时的无锁覆写竞态与 PAC 风险。
+// 2. /dev/null 仅拦截纯写归档（O_WRONLY 且无 O_EXCL，保留 O_CLOEXEC；fopen 仅拦截 w/a 且无 +/x），
+//    排除 O_RDWR / r+ 与 .mmap2 环形缓冲；openat 使用 orig_openat(AT_FDCWD, "/dev/null", ...)。
+// 3. 移除危险的 objc_copyClassList 前缀通配日志扫描（杜绝误 Hook 变参 logWithFormat:、BDSLogin 或带回调方法），
+//    改为显式验证的非变参白名单；且仅在开关开启时懒挂载，开关关闭时启动零开销。
 
 #import "DKCoolerRuntime.h"
 #import "fishhook.h"
 #import "DKKeys.h"
 #import "DKUtils.h"
 #import <UIKit/UIKit.h>
+#import <dlfcn.h>
 #import <fcntl.h>
 #import <stdarg.h>
 #import <stdatomic.h>
 #import <stdio.h>
 #import <string.h>
 
-#pragma mark - 1. 原生 C/C++ BDALog 写盘 /dev/null 重定向（零分配热路径）
+#pragma mark - 1. 原生 C/C++ BDALog 写盘 /dev/null 重定向（不可变 dlsym 指针 + 零分配热路径）
 
 static atomic_bool gDKCoolerSilenceLogsEnabled = false;
 static atomic_uint_fast64_t gDKCoolerALogSinkCount = 0;
 
-static int (*orig_open)(const char *path, int oflag, ...) = NULL;
-static int (*orig_openat)(int fd, const char *path, int oflag, ...) = NULL;
-static FILE *(*orig_fopen)(const char *filename, const char *mode) = NULL;
+static int (*gOrigOpen)(const char *path, int oflag, ...) = NULL;
+static int (*gOrigOpenat)(int fd, const char *path, int oflag, ...) = NULL;
+static FILE *(*gOrigFopen)(const char *filename, const char *mode) = NULL;
+
+static void DKInstallLocalLogsHooksIfNeeded(void);
 
 void DKCoolerRefreshLocalLogsFlag(void) {
-    atomic_store_explicit(&gDKCoolerSilenceLogsEnabled,
-                          DKPrefBool(DKKeyCoolerSilenceLocalLogs) ? true : false,
-                          memory_order_relaxed);
+    BOOL on = DKPrefBool(DKKeyCoolerSilenceLocalLogs);
+    atomic_store_explicit(&gDKCoolerSilenceLogsEnabled, on ? true : false, memory_order_relaxed);
+    if (on) {
+        DKInstallLocalLogsHooksIfNeeded();
+    }
 }
 
 uint64_t DKCoolerALogSinkHitCount(void) {
@@ -42,12 +45,21 @@ uint64_t DKCoolerALogSinkHitCount(void) {
 
 static inline BOOL DKCoolerIsALogArchivePath(const char *path) {
     if (!path || path[0] == '\0') return NO;
-    // 快速排除绝大多数非日志路径（无堆分配）
     if (strstr(path, "/Library/alog/") == NULL) return NO;
-    // 保留 prepare/*.mmap2.* 环形缓冲区，防止 mmap(/dev/null) 返回 ENODEV；
-    // 仅拦截真正落盘的 *.alog* 归档文件（例如 ready/*_BDALog_*.alog.iOS.1128）。
+    // 保留 prepare/*.mmap2.* 环形缓冲区，仅拦截 ready/ 或 *.alog 归档文件。
     if (strstr(path, "mmap") != NULL) return NO;
     return (strstr(path, ".alog") != NULL || strstr(path, "/ready/") != NULL);
+}
+
+static inline BOOL DKCoolerIsWriteOnlyOpen(int oflag) {
+    // 仅拦截纯写模式（O_WRONLY），排除 O_RDWR 与 O_EXCL，保留 O_CLOEXEC 语义。
+    return ((oflag & O_ACCMODE) == O_WRONLY) && ((oflag & O_EXCL) == 0);
+}
+
+static inline BOOL DKCoolerIsWriteOnlyFopenMode(const char *mode) {
+    if (!mode || (mode[0] != 'w' && mode[0] != 'a')) return NO;
+    // 排除读写模式 '+' 与独占创建 'x'
+    return (strchr(mode, '+') == NULL && strchr(mode, 'x') == NULL);
 }
 
 static int dk_hooked_open(const char *path, int oflag, ...) {
@@ -60,16 +72,16 @@ static int dk_hooked_open(const char *path, int oflag, ...) {
     }
 
     if (atomic_load_explicit(&gDKCoolerSilenceLogsEnabled, memory_order_relaxed) &&
-        (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_APPEND)) &&
+        DKCoolerIsWriteOnlyOpen(oflag) &&
         DKCoolerIsALogArchivePath(path)) {
         atomic_fetch_add_explicit(&gDKCoolerALogSinkCount, 1, memory_order_relaxed);
-        return orig_open("/dev/null", O_RDWR);
+        return gOrigOpen("/dev/null", O_WRONLY | (oflag & O_CLOEXEC));
     }
 
     if (oflag & O_CREAT) {
-        return orig_open(path, oflag, mode);
+        return gOrigOpen(path, oflag, mode);
     }
-    return orig_open(path, oflag);
+    return gOrigOpen(path, oflag);
 }
 
 static int dk_hooked_openat(int fd, const char *path, int oflag, ...) {
@@ -82,124 +94,89 @@ static int dk_hooked_openat(int fd, const char *path, int oflag, ...) {
     }
 
     if (atomic_load_explicit(&gDKCoolerSilenceLogsEnabled, memory_order_relaxed) &&
-        (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_APPEND)) &&
+        DKCoolerIsWriteOnlyOpen(oflag) &&
         DKCoolerIsALogArchivePath(path)) {
         atomic_fetch_add_explicit(&gDKCoolerALogSinkCount, 1, memory_order_relaxed);
-        return orig_open("/dev/null", O_RDWR);
+        return gOrigOpenat(AT_FDCWD, "/dev/null", O_WRONLY | (oflag & O_CLOEXEC));
     }
 
     if (oflag & O_CREAT) {
-        return orig_openat(fd, path, oflag, mode);
+        return gOrigOpenat(fd, path, oflag, mode);
     }
-    return orig_openat(fd, path, oflag);
+    return gOrigOpenat(fd, path, oflag);
 }
 
 static FILE *dk_hooked_fopen(const char *filename, const char *mode) {
     if (atomic_load_explicit(&gDKCoolerSilenceLogsEnabled, memory_order_relaxed) &&
-        mode != NULL && strpbrk(mode, "wa+") != NULL &&
+        DKCoolerIsWriteOnlyFopenMode(mode) &&
         DKCoolerIsALogArchivePath(filename)) {
         atomic_fetch_add_explicit(&gDKCoolerALogSinkCount, 1, memory_order_relaxed);
-        return orig_fopen("/dev/null", mode);
+        return gOrigFopen("/dev/null", mode);
     }
-    return orig_fopen(filename, mode);
+    return gOrigFopen(filename, mode);
 }
 
 static void DKInstallALogFileSink(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        DKCoolerRefreshLocalLogsFlag();
-        struct dk_rebinding rebs[3] = {
-            { "open",   (void *)dk_hooked_open,   (void **)&orig_open },
-            { "openat", (void *)dk_hooked_openat, (void **)&orig_openat },
-            { "fopen",  (void *)dk_hooked_fopen,  (void **)&orig_fopen },
-        };
-        if (dk_rebind_symbols(rebs, 3) == 0) {
-            DKCoolerRecordNote(@"M2-LocalLogs", @"已挂载 POSIX open/openat/fopen -> /dev/null 拦截 /Library/alog/*.alog 写盘");
+        // P0-1：预先经 dlsym 解析不可变原始函数指针，replaced 全部传 NULL 杜绝竞态覆写。
+        gOrigOpen   = (int (*)(const char *, int, ...))dlsym(RTLD_DEFAULT, "open");
+        gOrigOpenat = (int (*)(int, const char *, int, ...))dlsym(RTLD_DEFAULT, "openat");
+        gOrigFopen  = (FILE *(*)(const char *, const char *))dlsym(RTLD_DEFAULT, "fopen");
+
+        struct dk_rebinding rebs[3];
+        size_t count = 0;
+        if (gOrigOpen) {
+            rebs[count++] = (struct dk_rebinding){ "open", (void *)dk_hooked_open, NULL };
+        }
+        if (gOrigOpenat) {
+            rebs[count++] = (struct dk_rebinding){ "openat", (void *)dk_hooked_openat, NULL };
+        }
+        if (gOrigFopen) {
+            rebs[count++] = (struct dk_rebinding){ "fopen", (void *)dk_hooked_fopen, NULL };
+        }
+        if (count > 0 && dk_rebind_symbols(rebs, count) == 0) {
+            DKCoolerRecordNote(@"M2-LocalLogs",
+                [NSString stringWithFormat:@"已挂载 POSIX /dev/null 拦截 (%zu 符号，不可变 dlsym)", count]);
         }
     });
 }
 
-#pragma mark - 2. ObjC 层动态类扫描（BDALog / AWEALog / Heimdallr / TTTracker）
+#pragma mark - 2. 显式非变参 ObjC 白名单（ALog / Heimdallr / TTTracker）
 
 static BOOL DKLocalLogsSilenced(void) {
-    BOOL on = DKPrefBool(DKKeyCoolerSilenceLocalLogs);
-    atomic_store_explicit(&gDKCoolerSilenceLogsEnabled, on ? true : false, memory_order_relaxed);
-    return on;
+    return atomic_load_explicit(&gDKCoolerSilenceLogsEnabled, memory_order_relaxed);
 }
 
-static void DKScanAndHookALogObjCClasses(BOOL (^guard)(void)) {
-    NSString *mod = @"M2-LocalLogs";
-    unsigned int classCount = 0;
-    Class *classes = objc_copyClassList(&classCount);
-    if (!classes) return;
+static void DKInstallLocalLogsHooksIfNeeded(void) {
+    if (!DKPrefBool(DKKeyCoolerSilenceLocalLogs)) return;
+    atomic_store_explicit(&gDKCoolerSilenceLogsEnabled, true, memory_order_relaxed);
 
-    NSUInteger hookedMethods = 0;
-    for (unsigned int i = 0; i < classCount; i++) {
-        const char *rawName = class_getName(classes[i]);
-        if (!rawName) continue;
-        // 仅扫描 BDALog / AWEALog / TTALog / BDSLog 相关类，跳过系统类与崩溃修复类
-        if (strstr(rawName, "BDALog") == NULL &&
-            strstr(rawName, "AWEALog") == NULL &&
-            strstr(rawName, "TTALog") == NULL &&
-            strstr(rawName, "BDSLog") == NULL) {
-            continue;
-        }
-        if (strstr(rawName, "Crash") != NULL || strstr(rawName, "_hmd_subfix_") != NULL) {
-            continue;
-        }
-
-        NSString *clsName = [NSString stringWithUTF8String:rawName];
-        // 扫描实例方法与类方法中属于写入/刷盘的 void 方法
-        for (int pass = 0; pass < 2; pass++) {
-            BOOL isClassMethod = (pass == 1);
-            Class targetCls = isClassMethod ? object_getClass(classes[i]) : classes[i];
-            unsigned int mCount = 0;
-            Method *methods = class_copyMethodList(targetCls, &mCount);
-            if (!methods) continue;
-            NSMutableArray<NSString *> *sels = [NSMutableArray array];
-            for (unsigned int j = 0; j < mCount; j++) {
-                SEL sel = method_getName(methods[j]);
-                const char *selName = sel_getName(sel);
-                if (!selName) continue;
-                char retType[16] = {0};
-                method_getReturnType(methods[j], retType, sizeof(retType));
-                if (retType[0] != 'v') continue;
-
-                // 仅匹配明确的写日志/刷盘/上传方法，避免误伤 init/dealloc/配置方法
-                if (strncmp(selName, "log", 3) == 0 ||
-                    strncmp(selName, "alog", 4) == 0 ||
-                    strncmp(selName, "writeLog", 8) == 0 ||
-                    strncmp(selName, "flush", 5) == 0 ||
-                    strncmp(selName, "syncFlush", 9) == 0 ||
-                    strncmp(selName, "upload", 6) == 0 ||
-                    strstr(selName, "LogWithLevel:") != NULL ||
-                    strstr(selName, "logWithLevel:") != NULL) {
-                    [sels addObject:[NSString stringWithUTF8String:selName]];
-                }
-            }
-            free(methods);
-            if (sels.count > 0) {
-                hookedMethods += DKCoolerHookVoidNoOp(mod, clsName, sels, isClassMethod, guard);
-            }
-        }
-    }
-    free(classes);
-
-    if (hookedMethods > 0) {
-        DKCoolerRecordNote(mod, [NSString stringWithFormat:@"动态扫描命中 %lu 个 BDALog/AWEALog ObjC 方法",
-                                 (unsigned long)hookedMethods]);
-    }
-}
-
-static void DKInstallLocalLogsHooks(void) {
     NSString *mod = @"M2-LocalLogs";
     BOOL (^guard)(void) = ^BOOL { return DKLocalLogsSilenced(); };
 
-    // 1. POSIX 层 /dev/null 写盘拦截 + ObjC 动态类扫描
+    // 1. POSIX 层 /dev/null 写盘拦截（拦截全部 C/C++ BDALog v2 归档写入）
     DKInstallALogFileSink();
-    DKScanAndHookALogObjCClasses(guard);
 
-    // 2. Heimdallr 高频性能/卡顿采样与磁盘归档（保留基础崩溃保护）
+    // 2. 显式验证的非变参、无回调 ALog 刷盘方法（不再做前缀通配扫描）
+    NSArray<NSString *> *alogClasses = @[
+        @"BDALog",
+        @"BDALogManager",
+        @"AWEALog",
+        @"TTALog",
+    ];
+    NSArray<NSString *> *alogSafeSels = @[
+        @"flush",
+        @"flushAsync",
+        @"syncFlush",
+        @"writeLog:",
+    ];
+    for (NSString *cls in alogClasses) {
+        DKCoolerHookVoidNoOp(mod, cls, alogSafeSels, YES, guard);
+        DKCoolerHookVoidNoOp(mod, cls, alogSafeSels, NO, guard);
+    }
+
+    // 3. Heimdallr 高频性能/卡顿采样与磁盘归档（严格排除 Crash / OOM / Protector / SafeMode）
     NSArray<NSString *> *hmdClasses = @[
         @"HMDTTMonitor",
         @"HMDWatchDog",
@@ -231,7 +208,7 @@ static void DKInstallLocalLogsHooks(void) {
         DKCoolerHookVoidNoOp(mod, cls, @[ @"start", @"startMonitor" ], YES, guard);
     }
 
-    // 3. TTTracker / BDAutoTrack 本地 SQLite 事件入库静默（不碰 MSSDK / TTInstall）
+    // 4. TTTracker / BDAutoTrack 本地 SQLite 事件入库静默（不碰 MSSDK / TTInstall）
     NSArray<NSString *> *trackerClasses = @[
         @"BDAutoTrack",
         @"TTTracker",
@@ -261,12 +238,15 @@ static void DKInstallLocalLogsHooks(void) {
 
 __attribute__((constructor))
 static void DKCoolerLocalLogsInit(void) {
-    DKInstallLocalLogsHooks();
-    [[NSNotificationCenter defaultCenter]
-        addObserverForName:UIApplicationDidFinishLaunchingNotification
-                    object:nil
-                     queue:nil
-                usingBlock:^(__unused NSNotification *note) {
-                    DKInstallLocalLogsHooks();
-                }];
+    // 开关关闭时启动期完全零开销，不执行 fishhook 与任何类扫描。
+    if (DKPrefBool(DKKeyCoolerSilenceLocalLogs)) {
+        DKInstallLocalLogsHooksIfNeeded();
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidFinishLaunchingNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+                        DKInstallLocalLogsHooksIfNeeded();
+                    }];
+    }
 }

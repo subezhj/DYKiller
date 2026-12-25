@@ -46,7 +46,9 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
             @"非核心资源后台预载拦截",
             @"仅在 Forest/BDXRL/IESGurd 后台预载与频道同步入口前置剔除投屏、直播、电商、广告弹窗、问卷、剪映锚点与小程序；不拦截用户主动点击的前台按需加载，内置连续 3 次自动熔断放行。"
         );
-        return DKSettingsNeedsRestart(item);
+        return DKSettingsOnChange(item, ^{
+            DKCoolerRefreshGeckoFlags();
+        });
     });
 
     // M4-2：团购/收银台后台预载独立拦截开关
@@ -56,7 +58,9 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
             @"团购/收银台后台预载拦截",
             @"独立拦截 poi_ng_order_center、life_mc_lynx_* 与 fe_lynx_cashdesk* 的后台静默预载（节省 ~14 MB）；不拦截用户主动点开团购/收银台的前台加载。"
         );
-        return DKSettingsNeedsRestart(item);
+        return DKSettingsOnChange(item, ^{
+            DKCoolerRefreshGeckoFlags();
+        });
     });
 
     // M5：EffectSDK 特效与算法模型下载拦截
