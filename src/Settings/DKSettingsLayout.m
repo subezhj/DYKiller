@@ -624,6 +624,8 @@ static NSArray<DKSettingsSection *> *DKBuildMain(void) {
             DKRow(DKKeyCoolerAutoCleanStorage, @"ic_trash_outlined_20"),
             DKRow(DKKeyCoolerCleanNow, @"ic_trash_outlined_20"),
             DKRow(DKKeyCoolerRuntimeStatus, @"ic_videosearch_outlined_20"),
+            DKRow(DKKeyCoolerPerfProfiler, @"ic_speed_outlined_20"),
+            DKRow(DKKeyCoolerPerfExport, @"ic_phonearrowup_outlined_20"),
         ]),
     ]);
 

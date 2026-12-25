@@ -2,6 +2,7 @@
 
 #import "DKCoolerRuntime.h"
 #import "DKCoolerStorageCleaner.h"
+#import "DKCoolerPerfProfiler.h"
 #import "DKKeys.h"
 #import "DKSettings.h"
 #import "DKUtils.h"
@@ -138,12 +139,51 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
             @"诊断",
             ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
                 NSString *summary = [NSString stringWithFormat:
-                    @"最近保洁：%@\nALog /dev/null 拦截：%llu 次\nForest/Gecko 拦截：%llu 次\n\n%@",
+                    @"最近保洁：%@\nALog /dev/null 拦截：%llu 次\nForest 预载拦截：%llu 次\n\n%@",
                     DKCoolerLastCleanSummary(),
                     (unsigned long long)DKCoolerALogSinkHitCount(),
                     (unsigned long long)DKCoolerForestBlockedHitCount(),
                     DKCoolerDiagnosticSummary()];
                 DKCoolerPresentAlert(presenter, @"降温与减容 · 运行时命中", summary);
+            }
+        );
+        return DKSettingsWithoutBackup(item);
+    });
+
+    // M7-1：本次运行性能采样（纯进程内状态，默认关闭、不持久化、退出进程自动关闭，OFF 时严格 0 开销）
+    DKSettingsRegister(DKKeyCoolerPerfProfiler, ^AWESettingItemModel *{
+        NSString *status = DKPerfIsStopping() ? @"正在停止..." : (DKPerfIsEnabled() ? @"已开启（10s 采样）" : @"已关闭");
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerPerfProfiler,
+            @"本次运行性能采样",
+            status,
+            ^(AWESettingItemModel *row, UIViewController *presenter) {
+                if (DKPerfIsStopping()) {
+                    DKCoolerPresentAlert(presenter, @"性能采样", @"正在停止并导出上一轮采样，请稍候。");
+                    return;
+                }
+                BOOL next = !DKPerfIsEnabled();
+                DKPerfSetEnabled(next);
+                row.detail = next ? @"已开启（10s 采样）" : @"已关闭";
+                DKSettingsReloadCurrentPage();
+            }
+        );
+        DKSettingsWithInfo(item, @"默认关闭且不持久化，退出抖音自动关闭（关闭时 0 定时器、0 Mach 调用、0 写盘）。开启后每 10 秒低频采样线程 CPU/内存/磁盘写/唤醒，每分钟写入 Documents/DYKillerPerf/perf_report.json（<= 250 KiB）。");
+        return DKSettingsWithoutBackup(item);
+    });
+
+    // M7-2：导出并停止性能采样报告
+    DKSettingsRegister(DKKeyCoolerPerfExport, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerPerfExport,
+            @"导出并停止性能报告",
+            @"JSON",
+            ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
+                __weak UIViewController *weakPresenter = presenter;
+                DKPerfStopAndExport(^(__unused NSString *reportPath, NSString *summary) {
+                    DKSettingsReloadCurrentPage();
+                    DKCoolerPresentAlert(weakPresenter, @"性能采样报告", summary);
+                });
             }
         );
         return DKSettingsWithoutBackup(item);

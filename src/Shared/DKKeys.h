@@ -618,6 +618,9 @@ static NSString *const DKKeyCoolerBlockEffectSDK       = @"DYKillerCoolerBlockEf
 static NSString *const DKKeyCoolerAutoCleanStorage     = @"DYKillerCoolerAutoCleanStorage";
 static NSString *const DKKeyCoolerCleanNow             = @"DYKillerCoolerCleanNow";
 static NSString *const DKKeyCoolerRuntimeStatus        = @"DYKillerCoolerRuntimeStatus";
+// M7：轻量级进程内性能采样（默认关闭、不持久化、退出进程自动关闭）与导出动作
+static NSString *const DKKeyCoolerPerfProfiler         = @"DYKillerCoolerPerfProfiler";
+static NSString *const DKKeyCoolerPerfExport           = @"DYKillerCoolerPerfExport";
 
 #pragma mark - 功能组：调试工具
 

@@ -227,27 +227,15 @@ static unsigned long long DKCoolerPruneBDXBridgeStorage(NSFileManager *fm, NSStr
     NSUserDefaults *suite = [[NSUserDefaults alloc] initWithSuiteName:@"BDXBridgeStorage"];
     if (!suite) return 0;
 
-    static NSArray<NSString *> *prunePrefixes;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        prunePrefixes = @[
-            @"confirm_order_direct_show_data",
-            @"resource_control_center_config_data_key_order_homepage",
-            @"poi_content_preload_resource_",
-            @"guessSearchWordListCache",
-        ];
-    });
-
+    // P1-2：仅删除已实证无 TTL 且占 95.8%（2.51 MB）的 confirm_order_direct_show_data*，
+    // 绝不删 poi_content_preload_resource_*、订单首页配置或搜索缓存，保留 AWE_LAST_VIDEO_*。
     NSDictionary<NSString *, id> *allKeys = [suite dictionaryRepresentation];
     NSUInteger removedCount = 0;
     for (NSString *key in allKeys) {
         if (DKCoolerCleanShouldAbort()) break;
-        for (NSString *prefix in prunePrefixes) {
-            if ([key hasPrefix:prefix]) {
-                [suite removeObjectForKey:key];
-                removedCount++;
-                break;
-            }
+        if ([key hasPrefix:@"confirm_order_direct_show_data"]) {
+            [suite removeObjectForKey:key];
+            removedCount++;
         }
     }
     if (removedCount == 0) return 0;
@@ -307,26 +295,7 @@ static unsigned long long DKCoolerPerformCleanSync(NSString **summaryOut) {
         mmkvFreed += DKCoolerPruneBDXBridgeStorage(fm, home);
     }
 
-    // 4. 清理 gurd_cache 中已落盘的纯杂项黑名单频道（绝不触碰团购/收银台，父目录仅用 rmdir 删空目录）
-    if (!DKCoolerCleanShouldAbort()) {
-        NSString *gurdRoot = [home stringByAppendingPathComponent:@"Library/Application Support/gurd_cache"];
-        NSArray<NSString *> *accessKeys = [fm contentsOfDirectoryAtPath:gurdRoot error:nil];
-        for (NSString *ak in accessKeys) {
-            if (DKCoolerCleanShouldAbort()) break;
-            if ([ak hasPrefix:@"."]) continue;
-            NSString *akDir = [gurdRoot stringByAppendingPathComponent:ak];
-            NSArray<NSString *> *channels = [fm contentsOfDirectoryAtPath:akDir error:nil];
-            for (NSString *ch in channels) {
-                if (DKCoolerCleanShouldAbort()) break;
-                if (!DKCoolerIsNonCoreJunkTarget(ch)) continue;
-                NSString *chDir = [akDir stringByAppendingPathComponent:ch];
-                if (DKCoolerIsProtectedPath(chDir)) continue;
-                directFreed += DKCoolerClearDirectoryContents(fm, chDir);
-                // 仅在目录已空时移除空目录，绝不递归删除可能存在的保护子项
-                rmdir(chDir.fileSystemRepresentation);
-            }
-        }
-    }
+    // P1-2：冻结 M6 对 gurd_cache 频道目录的自动删除，避免绕过 M4 开关误伤团购/前台 Lynx 模板。
 
     unsigned long long totalFreed = directFreed + lruFreed + mmkvFreed;
     BOOL aborted = DKCoolerCleanShouldAbort();

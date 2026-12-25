@@ -178,11 +178,12 @@ static BOOL DKCoolerIsExplicitJunkOverride(NSString *lower) {
 }
 
 static BOOL DKCoolerIsCoreTarget(NSString *lower) {
-    // 显式保护：live_photo / keep_alive / recommend / 核心 UI 频道永不误杀
+    // 显式保护：团购内嵌 webcast_lynxview、live_photo、keep_alive 与核心 UI 频道永不误杀
     static NSArray<NSString *> *coreTokens;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         coreTokens = @[
+            @"webcast_lynxview",
             @"live_photo",
             @"livephoto",
             @"keep_alive",
@@ -219,12 +220,8 @@ static BOOL DKCoolerMatchesNonCoreJunkLower(NSString *lower) {
             @"webcast_",
             @"formatlive",
             @"z_live_lynx_template",
-            // 投屏 / 剪映锚点 / 推广 / 附近钻石入口 / 免费试用营销 / 小说
+            // 投屏 / 剪映锚点 / 推广 / 小说（P1-2：移出 nearby_* / anchor_landing_lynx / life_mc_* 避免绕过团购开关）
             @"screen_cast",
-            @"nearby_diamond_entrance",
-            @"nearby_dual",
-            @"anchor_landing_lynx",
-            @"life_mc_lynx_free_samples",
             @"douyin_mp_publish_lynx_store_promotion",
             @"jiangying-anchor",
             @"novel_",
@@ -258,6 +255,7 @@ static BOOL DKCoolerMatchesNonCoreJunkLower(NSString *lower) {
 }
 
 static BOOL DKCoolerMatchesGrouponCashdeskLower(NSString *lower) {
+    if (DKCoolerIsCoreTarget(lower)) return NO;
     static NSArray<NSString *> *grouponTokens;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -268,6 +266,8 @@ static BOOL DKCoolerMatchesGrouponCashdeskLower(NSString *lower) {
             @"life_mc_dy_",
             @"aweme_poi_lynx",
             @"life_groupon",
+            @"nearby_diamond_entrance",
+            @"nearby_dual",
         ];
     });
     for (NSString *tok in grouponTokens) {
@@ -402,14 +402,13 @@ static BOOL DKCoolerIsReadOnlyPreloadGetter(const char *selName) {
             strstr(selName, "Cache") != NULL);
 }
 
-/// 严格按 P0-3 / P1-7 语义挂载：
-/// - canShortCircuit 仅当返回 void && 不含 @? 参数 && 非 setChannels: 时为 YES；
-/// - 含 @? 回调或返回 @ 的方法，若过滤后集合变空，透传原始集合，绝不吞回调、绝不返回 nil。
-static BOOL DKCoolerHookPreloadOrSyncMethod(NSString *mod,
-                                            NSString *clsName,
-                                            SEL sel,
-                                            BOOL isClassMethod,
-                                            BOOL isSetChannels) {
+/// P1-1 严格收窄：仅 Hook 返回 void 且不含 "@?" 回调参数的纯后台 preload/prefetch 方法。
+/// 彻底撤除对 IESGurd 通用同步（syncResources* / pollWith* / enqueueSync* / setChannels:）的拦截，
+/// 杜绝改变前台 Lynx/Dito 按需请求的完成契约。
+static BOOL DKCoolerHookBackgroundPreloadVoid(NSString *mod,
+                                              NSString *clsName,
+                                              SEL sel,
+                                              BOOL isClassMethod) {
     Class cls = NSClassFromString(clsName);
     if (!cls) return NO;
     Method m = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
@@ -417,160 +416,108 @@ static BOOL DKCoolerHookPreloadOrSyncMethod(NSString *mod,
 
     char retType[16] = {0};
     method_getReturnType(m, retType, sizeof(retType));
-    if (retType[0] != 'v' && retType[0] != '@') return NO;
-    BOOL returnsObj = (retType[0] == '@');
-    BOOL hasCallback = DKCoolerMethodHasBlockArg(m);
-    BOOL canShortCircuit = (!returnsObj && !hasCallback && !isSetChannels);
+    // 仅允许 void 且无 "@?" Block 回调的方法，绝不拦截返回 task/promise 的方法或带回调方法
+    if (retType[0] != 'v' || DKCoolerMethodHasBlockArg(m)) return NO;
 
     unsigned int argCount = method_getNumberOfArguments(m);
     __block IMP origIMP = NULL;
     id block = nil;
 
     if (argCount == 3) {
-        if (returnsObj) {
-            block = ^id(id self, id a1) {
-                id f1 = a1;
-                if (DKCoolerFilterEnabled()) {
-                    if ([a1 isKindOfClass:NSArray.class]) {
-                        id cand = DKCoolerFilterChannelArray(a1, NULL);
-                        if ([(NSArray *)cand count] > 0) f1 = cand;
-                    } else if ([a1 isKindOfClass:NSDictionary.class]) {
-                        id cand = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)cand count] > 0) f1 = cand;
-                    }
-                }
-                return origIMP ? ((id (*)(id, SEL, id))origIMP)(self, sel, f1) : nil;
-            };
-        } else {
-            block = ^(id self, id a1) {
-                id f1 = a1;
-                if (DKCoolerFilterEnabled()) {
-                    if ([a1 isKindOfClass:NSArray.class]) {
-                        id cand = DKCoolerFilterChannelArray(a1, NULL);
-                        if ([(NSArray *)cand count] == 0) {
-                            if (canShortCircuit) return;
-                            // setChannels: 允许透传过滤后的空数组；带回调方法透传原始数组保回调
-                            f1 = isSetChannels ? cand : a1;
-                        } else {
+        block = ^(id self, id a1) {
+            id f1 = a1;
+            if (DKCoolerFilterEnabled()) {
+                if ([a1 isKindOfClass:NSArray.class]) {
+                    if ([(NSArray *)a1 count] > 0) {
+                        BOOL changed = NO;
+                        id cand = DKCoolerFilterChannelArray(a1, &changed);
+                        if (changed) {
+                            if ([(NSArray *)cand count] == 0) return;
                             f1 = cand;
                         }
-                    } else if ([a1 isKindOfClass:NSDictionary.class]) {
-                        id cand = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)cand count] == 0) {
-                            if (canShortCircuit) return;
-                            f1 = isSetChannels ? cand : a1;
-                        } else {
+                    }
+                } else if ([a1 isKindOfClass:NSDictionary.class]) {
+                    if ([(NSDictionary *)a1 count] > 0) {
+                        BOOL changed = NO;
+                        id cand = DKCoolerFilterChannelDictionary(a1, &changed);
+                        if (changed) {
+                            if ([(NSDictionary *)cand count] == 0) return;
                             f1 = cand;
                         }
-                    } else if (canShortCircuit) {
-                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1);
-                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
-                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                            return;
-                        }
+                    }
+                } else {
+                    NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1);
+                    if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                        return;
                     }
                 }
-                if (origIMP) ((void (*)(id, SEL, id))origIMP)(self, sel, f1);
-            };
-        }
+            }
+            if (origIMP) ((void (*)(id, SEL, id))origIMP)(self, sel, f1);
+        };
     } else if (argCount == 4) {
-        if (returnsObj) {
-            block = ^id(id self, id a1, id a2) {
-                id f1 = a1, f2 = a2;
-                if (DKCoolerFilterEnabled()) {
-                    if ([a1 isKindOfClass:NSArray.class]) {
-                        id cand = DKCoolerFilterChannelArray(a1, NULL);
-                        if ([(NSArray *)cand count] > 0) f1 = cand;
-                    } else if ([a1 isKindOfClass:NSDictionary.class]) {
-                        id cand = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)cand count] > 0) f1 = cand;
-                    } else if ([a2 isKindOfClass:NSArray.class]) {
-                        id cand = DKCoolerFilterChannelArray(a2, NULL);
-                        if ([(NSArray *)cand count] > 0) f2 = cand;
+        block = ^(id self, id a1, id a2) {
+            id f1 = a1, f2 = a2;
+            if (DKCoolerFilterEnabled()) {
+                if ([a1 isKindOfClass:NSArray.class] && [(NSArray *)a1 count] > 0) {
+                    BOOL changed = NO;
+                    id cand = DKCoolerFilterChannelArray(a1, &changed);
+                    if (changed) {
+                        if ([(NSArray *)cand count] == 0) return;
+                        f1 = cand;
+                    }
+                } else if ([a1 isKindOfClass:NSDictionary.class] && [(NSDictionary *)a1 count] > 0) {
+                    BOOL changed = NO;
+                    id cand = DKCoolerFilterChannelDictionary(a1, &changed);
+                    if (changed) {
+                        if ([(NSDictionary *)cand count] == 0) return;
+                        f1 = cand;
+                    }
+                } else if ([a2 isKindOfClass:NSArray.class] && [(NSArray *)a2 count] > 0) {
+                    BOOL changed = NO;
+                    id cand = DKCoolerFilterChannelArray(a2, &changed);
+                    if (changed) {
+                        if ([(NSArray *)cand count] == 0) return;
+                        f2 = cand;
+                    }
+                } else {
+                    NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1) ?: DKCoolerExtractBlockedKeyFromObject(a2);
+                    if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                        return;
                     }
                 }
-                return origIMP ? ((id (*)(id, SEL, id, id))origIMP)(self, sel, f1, f2) : nil;
-            };
-        } else {
-            block = ^(id self, id a1, id a2) {
-                id f1 = a1, f2 = a2;
-                if (DKCoolerFilterEnabled()) {
-                    if ([a1 isKindOfClass:NSArray.class]) {
-                        id cand = DKCoolerFilterChannelArray(a1, NULL);
-                        if ([(NSArray *)cand count] == 0) {
-                            if (canShortCircuit) return;
-                        } else {
-                            f1 = cand;
-                        }
-                    } else if ([a1 isKindOfClass:NSDictionary.class]) {
-                        id cand = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)cand count] == 0) {
-                            if (canShortCircuit) return;
-                        } else {
-                            f1 = cand;
-                        }
-                    } else if ([a2 isKindOfClass:NSArray.class]) {
-                        id cand = DKCoolerFilterChannelArray(a2, NULL);
-                        if ([(NSArray *)cand count] == 0) {
-                            if (canShortCircuit) return;
-                        } else {
-                            f2 = cand;
-                        }
-                    } else if (canShortCircuit) {
-                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1) ?: DKCoolerExtractBlockedKeyFromObject(a2);
-                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
-                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                            return;
-                        }
-                    }
-                }
-                if (origIMP) ((void (*)(id, SEL, id, id))origIMP)(self, sel, f1, f2);
-            };
-        }
+            }
+            if (origIMP) ((void (*)(id, SEL, id, id))origIMP)(self, sel, f1, f2);
+        };
     } else if (argCount == 5) {
-        if (returnsObj) {
-            block = ^id(id self, id a1, id a2, id a3) {
-                id f1 = a1, f2 = a2, f3 = a3;
-                if (DKCoolerFilterEnabled()) {
-                    if ([a2 isKindOfClass:NSArray.class]) {
-                        id cand = DKCoolerFilterChannelArray(a2, NULL);
-                        if ([(NSArray *)cand count] > 0) f2 = cand;
-                    } else if ([a1 isKindOfClass:NSDictionary.class]) {
-                        id cand = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)cand count] > 0) f1 = cand;
+        block = ^(id self, id a1, id a2, id a3) {
+            id f1 = a1, f2 = a2, f3 = a3;
+            if (DKCoolerFilterEnabled()) {
+                if ([a2 isKindOfClass:NSArray.class] && [(NSArray *)a2 count] > 0) {
+                    BOOL changed = NO;
+                    id cand = DKCoolerFilterChannelArray(a2, &changed);
+                    if (changed) {
+                        if ([(NSArray *)cand count] == 0) return;
+                        f2 = cand;
+                    }
+                } else if ([a1 isKindOfClass:NSDictionary.class] && [(NSDictionary *)a1 count] > 0) {
+                    BOOL changed = NO;
+                    id cand = DKCoolerFilterChannelDictionary(a1, &changed);
+                    if (changed) {
+                        if ([(NSDictionary *)cand count] == 0) return;
+                        f1 = cand;
+                    }
+                } else {
+                    NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1) ?: DKCoolerExtractBlockedKeyFromObject(a2);
+                    if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
+                        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+                        return;
                     }
                 }
-                return origIMP ? ((id (*)(id, SEL, id, id, id))origIMP)(self, sel, f1, f2, f3) : nil;
-            };
-        } else {
-            block = ^(id self, id a1, id a2, id a3) {
-                id f1 = a1, f2 = a2, f3 = a3;
-                if (DKCoolerFilterEnabled()) {
-                    if ([a2 isKindOfClass:NSArray.class]) {
-                        id cand = DKCoolerFilterChannelArray(a2, NULL);
-                        if ([(NSArray *)cand count] == 0) {
-                            if (canShortCircuit) return;
-                        } else {
-                            f2 = cand;
-                        }
-                    } else if ([a1 isKindOfClass:NSDictionary.class]) {
-                        id cand = DKCoolerFilterChannelDictionary(a1, NULL);
-                        if ([(NSDictionary *)cand count] == 0) {
-                            if (canShortCircuit) return;
-                        } else {
-                            f1 = cand;
-                        }
-                    } else if (canShortCircuit) {
-                        NSString *hit = DKCoolerExtractBlockedKeyFromObject(a1) ?: DKCoolerExtractBlockedKeyFromObject(a2);
-                        if (hit && DKCoolerCircuitShouldBlockTarget(hit)) {
-                            atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
-                            return;
-                        }
-                    }
-                }
-                if (origIMP) ((void (*)(id, SEL, id, id, id))origIMP)(self, sel, f1, f2, f3);
-            };
-        }
+            }
+            if (origIMP) ((void (*)(id, SEL, id, id, id))origIMP)(self, sel, f1, f2, f3);
+        };
     } else {
         return NO;
     }
@@ -583,24 +530,23 @@ static BOOL DKCoolerHookPreloadOrSyncMethod(NSString *mod,
 static void DKInstallForestAndGeckoHooksOnce(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *mod = @"M4-ForestGecko";
+        NSString *mod = @"M4-ForestPreload";
         unsigned int classCount = 0;
         Class *classes = objc_copyClassList(&classCount);
         if (!classes) return;
 
         NSUInteger forestHooks = 0;
-        NSUInteger gurdHooks = 0;
 
         for (unsigned int i = 0; i < classCount; i++) {
             const char *rawName = class_getName(classes[i]);
             if (!rawName) continue;
 
+            // P1-1：仅扫描 Forest / BDXRL 后台预载类，不再拦截 IESGurd 前台按需同步与 setChannels:
             BOOL isForest = (strncmp(rawName, "IESForest", 9) == 0 ||
                              strncmp(rawName, "BDXForest", 9) == 0 ||
                              strncmp(rawName, "BDXRL", 5) == 0 ||
                              strncmp(rawName, "BDXResourceLoader", 17) == 0);
-            BOOL isGurd = (strncmp(rawName, "IESGurd", 7) == 0);
-            if (!isForest && !isGurd) continue;
+            if (!isForest) continue;
 
             NSString *clsName = [NSString stringWithUTF8String:rawName];
             for (int pass = 0; pass < 2; pass++) {
@@ -615,25 +561,11 @@ static void DKInstallForestAndGeckoHooksOnce(void) {
                     const char *selName = sel_getName(sel);
                     if (!selName) continue;
 
-                    BOOL isSetChannels = NO;
-                    BOOL match = NO;
-                    if (isForest) {
-                        // 仅匹配后台预载入口，排除 preloaded/ForKey/ForURL 等前台只读 getter
-                        if ((strncmp(selName, "preload", 7) == 0 || strncmp(selName, "prefetch", 8) == 0) &&
-                            !DKCoolerIsReadOnlyPreloadGetter(selName)) {
-                            match = YES;
+                    if ((strncmp(selName, "preload", 7) == 0 || strncmp(selName, "prefetch", 8) == 0) &&
+                        !DKCoolerIsReadOnlyPreloadGetter(selName)) {
+                        if (DKCoolerHookBackgroundPreloadVoid(mod, clsName, sel, isClassMethod)) {
+                            forestHooks++;
                         }
-                    } else if (isGurd) {
-                        isSetChannels = (strcmp(selName, "setChannels:") == 0);
-                        match = (strncmp(selName, "syncResources", 13) == 0 ||
-                                 strncmp(selName, "pollWith", 8) == 0 ||
-                                 strncmp(selName, "enqueueSync", 11) == 0 ||
-                                 isSetChannels);
-                    }
-
-                    if (match && DKCoolerHookPreloadOrSyncMethod(mod, clsName, sel, isClassMethod, isSetChannels)) {
-                        if (isForest) forestHooks++;
-                        else gurdHooks++;
                     }
                 }
                 free(methods);
@@ -641,9 +573,9 @@ static void DKInstallForestAndGeckoHooksOnce(void) {
         }
         free(classes);
 
-        if (forestHooks > 0 || gurdHooks > 0) {
-            DKCoolerRecordNote(mod, [NSString stringWithFormat:@"单次扫描命中 Forest/BDXRL 预载 %lu 个 / IESGurd 同步 %lu 个方法",
-                                     (unsigned long)forestHooks, (unsigned long)gurdHooks]);
+        if (forestHooks > 0) {
+            DKCoolerRecordNote(mod, [NSString stringWithFormat:@"单次扫描命中 Forest/BDXRL 无回调后台预载 %lu 个方法（IESGurd 前台同步已全放行）",
+                                     (unsigned long)forestHooks]);
         }
     });
 }
