@@ -109,7 +109,33 @@ BOOL DKCoolerReplaceClassMethod(NSString *module,
     return DKCoolerReplaceMethod(module, className, selector, YES, block, origIMPOut);
 }
 
-// 按参数个数生成严格匹配的 void 转发包装，避免 arm64 ABI 寄存器错位。
+// 校验方法所有参数是否均通过 arm64 通用整数寄存器（x2..x5）传递，排除浮点/结构体参数避免 ABI 错位。
+static BOOL DKCoolerMethodArgsAreGPR(Method method) {
+    unsigned int argCount = method_getNumberOfArguments(method);
+    for (unsigned int i = 2; i < argCount; i++) {
+        char argType[32] = {0};
+        method_getArgumentType(method, i, argType, sizeof(argType));
+        const char *t = argType;
+        // 跳过类型限定符（r=const, n=in, N=inout, o=out, O=bycopy, R=byref, V=oneway）
+        while (*t == 'r' || *t == 'n' || *t == 'N' || *t == 'o' || *t == 'O' || *t == 'R' || *t == 'V') {
+            t++;
+        }
+        switch (*t) {
+            case '@': case '#': case ':':
+            case 'c': case 'C': case 's': case 'S':
+            case 'i': case 'I': case 'l': case 'L':
+            case 'q': case 'Q': case 'B':
+            case '^': case '*':
+                break;
+            default:
+                return NO;
+        }
+    }
+    return YES;
+}
+
+// 按参数个数生成严格匹配的 void 转发包装：所有透传参数使用 uintptr_t（不触发 ARC retain/release，
+// 同时兼容对象指针与 BOOL/NSInteger 等标量，彻底杜绝标量 0x1 传给 objc_retain 引发 SIGSEGV）。
 static BOOL DKCoolerInstallVoidNoOp(NSString *module,
                                     NSString *className,
                                     SEL selector,
@@ -118,7 +144,7 @@ static BOOL DKCoolerInstallVoidNoOp(NSString *module,
     Class cls = NSClassFromString(className);
     if (!cls) return NO;
     Method method = isClassMethod ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector);
-    if (!method) return NO;
+    if (!method || !DKCoolerMethodArgsAreGPR(method)) return NO;
 
     char retType[16] = {0};
     method_getReturnType(method, retType, sizeof(retType));
@@ -134,24 +160,24 @@ static BOOL DKCoolerInstallVoidNoOp(NSString *module,
             if (origIMP) ((void (*)(id, SEL))origIMP)(self, selector);
         };
     } else if (argCount == 3) {
-        block = ^(id self, id a1) {
+        block = ^(id self, uintptr_t a1) {
             if (shouldBlock && shouldBlock()) return;
-            if (origIMP) ((void (*)(id, SEL, id))origIMP)(self, selector, a1);
+            if (origIMP) ((void (*)(id, SEL, uintptr_t))origIMP)(self, selector, a1);
         };
     } else if (argCount == 4) {
-        block = ^(id self, id a1, id a2) {
+        block = ^(id self, uintptr_t a1, uintptr_t a2) {
             if (shouldBlock && shouldBlock()) return;
-            if (origIMP) ((void (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2);
+            if (origIMP) ((void (*)(id, SEL, uintptr_t, uintptr_t))origIMP)(self, selector, a1, a2);
         };
     } else if (argCount == 5) {
-        block = ^(id self, id a1, id a2, id a3) {
+        block = ^(id self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
             if (shouldBlock && shouldBlock()) return;
-            if (origIMP) ((void (*)(id, SEL, id, id, id))origIMP)(self, selector, a1, a2, a3);
+            if (origIMP) ((void (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t))origIMP)(self, selector, a1, a2, a3);
         };
     } else if (argCount == 6) {
-        block = ^(id self, id a1, id a2, id a3, id a4) {
+        block = ^(id self, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
             if (shouldBlock && shouldBlock()) return;
-            if (origIMP) ((void (*)(id, SEL, id, id, id, id))origIMP)(self, selector, a1, a2, a3, a4);
+            if (origIMP) ((void (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t))origIMP)(self, selector, a1, a2, a3, a4);
         };
     } else {
         return NO;
@@ -182,7 +208,7 @@ static BOOL DKCoolerInstallNilNoOp(NSString *module,
     Class cls = NSClassFromString(className);
     if (!cls) return NO;
     Method method = isClassMethod ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector);
-    if (!method) return NO;
+    if (!method || !DKCoolerMethodArgsAreGPR(method)) return NO;
 
     char retType[16] = {0};
     method_getReturnType(method, retType, sizeof(retType));
@@ -198,19 +224,19 @@ static BOOL DKCoolerInstallNilNoOp(NSString *module,
             return origIMP ? ((id (*)(id, SEL))origIMP)(self, selector) : nil;
         };
     } else if (argCount == 3) {
-        block = ^id(id self, id a1) {
+        block = ^id(id self, uintptr_t a1) {
             if (shouldBlock && shouldBlock()) return nil;
-            return origIMP ? ((id (*)(id, SEL, id))origIMP)(self, selector, a1) : nil;
+            return origIMP ? ((id (*)(id, SEL, uintptr_t))origIMP)(self, selector, a1) : nil;
         };
     } else if (argCount == 4) {
-        block = ^id(id self, id a1, id a2) {
+        block = ^id(id self, uintptr_t a1, uintptr_t a2) {
             if (shouldBlock && shouldBlock()) return nil;
-            return origIMP ? ((id (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2) : nil;
+            return origIMP ? ((id (*)(id, SEL, uintptr_t, uintptr_t))origIMP)(self, selector, a1, a2) : nil;
         };
     } else if (argCount == 5) {
-        block = ^id(id self, id a1, id a2, id a3) {
+        block = ^id(id self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
             if (shouldBlock && shouldBlock()) return nil;
-            return origIMP ? ((id (*)(id, SEL, id, id, id))origIMP)(self, selector, a1, a2, a3) : nil;
+            return origIMP ? ((id (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t))origIMP)(self, selector, a1, a2, a3) : nil;
         };
     } else {
         return NO;
@@ -242,7 +268,7 @@ static BOOL DKCoolerInstallBoolReturn(NSString *module,
     Class cls = NSClassFromString(className);
     if (!cls) return NO;
     Method method = isClassMethod ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector);
-    if (!method) return NO;
+    if (!method || !DKCoolerMethodArgsAreGPR(method)) return NO;
 
     char retType[16] = {0};
     method_getReturnType(method, retType, sizeof(retType));
@@ -258,14 +284,14 @@ static BOOL DKCoolerInstallBoolReturn(NSString *module,
             return origIMP ? ((BOOL (*)(id, SEL))origIMP)(self, selector) : fallbackValue;
         };
     } else if (argCount == 3) {
-        block = ^BOOL(id self, id a1) {
+        block = ^BOOL(id self, uintptr_t a1) {
             if (shouldBlock && shouldBlock()) return fallbackValue;
-            return origIMP ? ((BOOL (*)(id, SEL, id))origIMP)(self, selector, a1) : fallbackValue;
+            return origIMP ? ((BOOL (*)(id, SEL, uintptr_t))origIMP)(self, selector, a1) : fallbackValue;
         };
     } else if (argCount == 4) {
-        block = ^BOOL(id self, id a1, id a2) {
+        block = ^BOOL(id self, uintptr_t a1, uintptr_t a2) {
             if (shouldBlock && shouldBlock()) return fallbackValue;
-            return origIMP ? ((BOOL (*)(id, SEL, id, id))origIMP)(self, selector, a1, a2) : fallbackValue;
+            return origIMP ? ((BOOL (*)(id, SEL, uintptr_t, uintptr_t))origIMP)(self, selector, a1, a2) : fallbackValue;
         };
     } else {
         return NO;

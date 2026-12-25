@@ -119,6 +119,12 @@ static void DKCoolerHookGeckoChannelsArg1(NSString *mod, NSString *clsName, NSSt
     if (retType[0] != 'v') return;
 
     unsigned int argCount = method_getNumberOfArguments(m);
+    // 校验所有参数均为 ObjC 对象（@），防止非对象标量触发 ARC objc_retain 闪退。
+    for (unsigned int i = 2; i < argCount; i++) {
+        char argType[16] = {0};
+        method_getArgumentType(m, i, argType, sizeof(argType));
+        if (argType[0] != '@') return;
+    }
     __block IMP origIMP = NULL;
     id block = nil;
 
