@@ -21,12 +21,28 @@ static atomic_bool gInstallScheduled = false;
 static BOOL gHooksInstalled = NO;
 static NSUInteger gInstallAttempts = 0;
 
+static BOOL gDKRecommendEverModified = NO;
+
 static BOOL DKHideSearchTrendingBoardOn(void) {
-    return DKPrefBool(DKKeyHideSearchTrendingBoard);
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sVal = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sVal = DKPrefBool(DKKeyHideSearchTrendingBoard);
+        sEpoch = epoch;
+    }
+    return sVal;
 }
 
 static BOOL DKHideSearchRecommendOn(void) {
-    return DKPrefBool(DKKeyHideSearchRecommend);
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sVal = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sVal = DKPrefBool(DKKeyHideSearchRecommend);
+        sEpoch = epoch;
+    }
+    return sVal;
 }
 
 static char kDKRecommendHiddenKey;
@@ -35,7 +51,10 @@ static char kDKRecommendFrameKey;
 static char kDKRecommendRetainedHeightKey;
 
 static UIView *DKRecommendLynxRoot(UIView *root, UIView **history, UIView **recommend) {
-    NSString *lynxClass = @"UILynxView";
+    static Class lynxCls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lynxCls = NSClassFromString(@"UILynxView"); });
+    if (!lynxCls) return nil;
     NSMutableArray<UIView *> *pending = [NSMutableArray arrayWithObject:root];
     while (pending.count) {
         UIView *view = pending.lastObject;
@@ -43,7 +62,7 @@ static UIView *DKRecommendLynxRoot(UIView *root, UIView **history, UIView **reco
         NSMutableArray<UIView *> *fullWidth = [NSMutableArray array];
         CGFloat width = CGRectGetWidth(view.bounds);
         for (UIView *child in view.subviews) {
-            if ([NSStringFromClass(child.class) isEqualToString:lynxClass]
+            if ([child isKindOfClass:lynxCls]
                 && fabs(CGRectGetMinX(child.frame)) <= 1.0
                 && fabs(CGRectGetWidth(child.frame) - width) <= 1.0
                 && CGRectGetHeight(child.bounds) > 40.0) {
@@ -79,12 +98,14 @@ static void DKSetRecommendFrame(UIView *view, CGRect frame) {
 }
 
 static void DKSyncSearchRecommendCell(UIView *cell) {
+    BOOL hideOn = DKHideSearchRecommendOn();
+    if (!hideOn && !gDKRecommendEverModified) return;
     UIView *history = nil;
     UIView *recommend = nil;
     UIView *lynxRoot = DKRecommendLynxRoot(cell, &history, &recommend);
     if (!lynxRoot || !history || !recommend) return;
 
-    if (!DKHideSearchRecommendOn()) {
+    if (!hideOn) {
         objc_setAssociatedObject(cell, &kDKRecommendRetainedHeightKey, nil,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
@@ -113,6 +134,7 @@ static void DKSyncSearchRecommendCell(UIView *cell) {
                                  @(recommend.userInteractionEnabled),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    gDKRecommendEverModified = YES;
     recommend.hidden = YES;
     recommend.userInteractionEnabled = NO;
 
@@ -200,6 +222,10 @@ static void DKSearchImageAdded(const struct mach_header *header, intptr_t slide)
 %hook CachalotCommonCollectionViewCell
 
 - (void)applyLayoutAttributes:(UICollectionViewLayoutAttributes *)attributes {
+    if (!DKHideSearchRecommendOn() && !gDKRecommendEverModified) {
+        %orig;
+        return;
+    }
     NSNumber *height = objc_getAssociatedObject(self, &kDKRecommendRetainedHeightKey);
     if (!height || !DKHideSearchRecommendOn()) {
         %orig;
@@ -214,6 +240,7 @@ static void DKSearchImageAdded(const struct mach_header *header, intptr_t slide)
 
 - (void)layoutSubviews {
     %orig;
+    if (!DKHideSearchRecommendOn() && !gDKRecommendEverModified) return;
     DKSyncSearchRecommendCell((UIView *)self);
 }
 
@@ -221,7 +248,14 @@ static void DKSearchImageAdded(const struct mach_header *header, intptr_t slide)
 
 // 屏蔽视频挂件与拍同款/电商/投票贴纸（不影响正常视频与文案）
 static BOOL DKHideFeedStickersAndWidgetsOn(void) {
-    return DKPrefBool(DKKeyHideFeedStickersAndWidgets);
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sVal = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sVal = DKPrefBool(DKKeyHideFeedStickersAndWidgets);
+        sEpoch = epoch;
+    }
+    return sVal;
 }
 
 %hook AWEFeedStickerContainerView
@@ -230,10 +264,11 @@ static BOOL DKHideFeedStickersAndWidgetsOn(void) {
     %orig;
     if (DKHideFeedStickersAndWidgetsOn()) {
         for (UIView *subview in self.subviews) {
+            if (subview.hidden) continue;
             NSString *cls = NSStringFromClass([subview class]);
             // 过滤营销挂件、拍同款气泡、电商卡片、投票组件
             if ([cls containsString:@"Sticker"] || [cls containsString:@"Interact"] || [cls containsString:@"Widget"]) {
-                if (!subview.hidden) subview.hidden = YES;
+                subview.hidden = YES;
             }
         }
     }

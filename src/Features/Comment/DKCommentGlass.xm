@@ -110,11 +110,25 @@ static UIUserInterfaceStyle DKGlassStyleForView(UIView *view) {
 }
 
 static BOOL DKCommentGlassEnabled(void) {
-    return DKGlassOSAvailable() && DKPrefBool(DKKeyCommentGlass);
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sEnabled = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sEnabled = DKGlassOSAvailable() && DKPrefBool(DKKeyCommentGlass);
+        sEpoch = epoch;
+    }
+    return sEnabled;
 }
 
 static BOOL DKCommentGlassUsesClearMaterial(void) {
-    return DKGlassOSAvailable() && DKPrefBool(DKKeyCommentGlassClear);
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sClear = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sClear = DKGlassOSAvailable() && DKPrefBool(DKKeyCommentGlassClear);
+        sEpoch = epoch;
+    }
+    return sClear;
 }
 
 static UIUserInterfaceStyle DKGlassOverrideStyle(BOOL clear, UIUserInterfaceStyle style) {

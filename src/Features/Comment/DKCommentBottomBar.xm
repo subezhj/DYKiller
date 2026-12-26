@@ -38,9 +38,29 @@ static __weak UIView *gEditingTextView;
 static __weak AWECommentContainerViewController *gEditingController;
 
 static NSString *const kDKEmoticonPanelClass = @"AWEIMEmoticonPanelContainerView";
+static BOOL gDKCommentListEverModified = NO;
+static BOOL gDKDetailBarEverModified = NO;
 
 static DKDisplayMode DKCommentBarMode(void) {
-    return DKPrefDisplayMode(DKKeyCommentReplyBottomBarMode);
+    static uint32_t sEpoch = UINT32_MAX;
+    static DKDisplayMode sMode = DKDisplayModeShow;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sMode = DKPrefDisplayMode(DKKeyCommentReplyBottomBarMode);
+        sEpoch = epoch;
+    }
+    return sMode;
+}
+
+static BOOL DKDetailHideBottomBarCached(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sHide = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sHide = DKPrefBool(DKKeyDetailHideBottomBar);
+        sEpoch = epoch;
+    }
+    return sHide;
 }
 
 static BOOL DKReadBoolSelector(id object, SEL selector) {
@@ -104,9 +124,12 @@ static BOOL DKViewIsDescendantOfView(UIView *view, UIView *ancestor) {
 // 切换表情面板会触发 textView 结束编辑但仍在输入流程中，若容器内存在可见表情面板则不抑制输入容器。
 static BOOL DKContainsVisibleEmoticonPanel(UIView *view, NSUInteger depth) {
     if (!view || depth > 5) return NO;
+    static Class emoticonCls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ emoticonCls = NSClassFromString(kDKEmoticonPanelClass); });
     for (UIView *subview in view.subviews) {
         if (subview.hidden || subview.alpha < 0.01 || CGRectIsEmpty(subview.bounds)) continue;
-        if ([NSStringFromClass(subview.class) isEqualToString:kDKEmoticonPanelClass]) return YES;
+        if (emoticonCls && [subview isKindOfClass:emoticonCls]) return YES;
         if (DKContainsVisibleEmoticonPanel(subview, depth + 1)) return YES;
     }
     return NO;
@@ -348,7 +371,8 @@ static AWECommentContainerViewController *DKActiveCommentControllerInWindow(UIWi
 
 // 作品详情页底栏移除开关开启，或评论输入栏处于隐藏/移除态时抑制该底栏。
 static BOOL DKShouldSuppressDetailInputBackground(AWECommentInputBackgroundView *backgroundView) {
-    if (DKPrefBool(DKKeyDetailHideBottomBar)) return YES;
+    if (DKDetailHideBottomBarCached()) return YES;
+    if (DKCommentBarMode() == DKDisplayModeShow) return NO;
     AWECommentContainerViewController *controller = DKActiveCommentControllerInWindow(backgroundView.window);
     return DKCommentControllerShouldFill(controller);
 }
@@ -373,7 +397,9 @@ static void DKSyncDetailBarFillAlpha(AWECommentInputBackgroundView *backgroundVi
 
 static void DKApplyDetailInputBackgroundState(AWECommentInputBackgroundView *backgroundView) {
     if (!backgroundView) return;
+    if (!DKDetailHideBottomBarCached() && DKCommentBarMode() == DKDisplayModeShow && !gDKDetailBarEverModified) return;
     if (DKShouldSuppressDetailInputBackground(backgroundView)) {
+        gDKDetailBarEverModified = YES;
         DKSuppressView(backgroundView, NO);
     } else if ([objc_getAssociatedObject(backgroundView, &kViewManagedKey) boolValue]) {
         DKRestoreView(backgroundView);
@@ -397,6 +423,7 @@ static void DKApplyCommentControllerState(AWECommentContainerViewController *con
 
     BOOL standard = DKCommentControllerIsStandard(controller);
     DKDisplayMode mode = DKCommentBarMode();
+    if (mode != DKDisplayModeShow) gDKCommentListEverModified = YES;
     BOOL suppress = DKCommentControllerShouldSuppress(controller);
     if (mode == DKDisplayModeShow || !standard) {
         objc_setAssociatedObject(controller, &kCommentEditingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -471,11 +498,17 @@ static void DKSetCommentEditing(AWECommentContainerViewController *controller, B
 
 // 在 setFrame: 写入前直接修正传入高度，避免布局反馈环。
 - (void)setFrame:(CGRect)frame {
-    DKStretchCommentListFrame(self, &frame);
+    if (DKCommentBarMode() != DKDisplayModeShow || gDKCommentListEverModified) {
+        DKStretchCommentListFrame(self, &frame);
+    }
     %orig(frame);
 }
 
 - (void)setContentInset:(UIEdgeInsets)contentInset {
+    if (DKCommentBarMode() == DKDisplayModeShow && !gDKCommentListEverModified) {
+        %orig(contentInset);
+        return;
+    }
     if ([objc_getAssociatedObject(self, &kListApplyingContentInsetKey) boolValue]) {
         %orig(contentInset);
         return;
@@ -486,12 +519,19 @@ static void DKSetCommentEditing(AWECommentContainerViewController *controller, B
         objc_setAssociatedObject(self, &kListNativeContentInsetKey,
                                  [NSValue valueWithUIEdgeInsets:contentInset],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (DKCommentControllerShouldFill(controller)) contentInset.bottom = 0.0;
+        if (DKCommentControllerShouldFill(controller)) {
+            gDKCommentListEverModified = YES;
+            contentInset.bottom = 0.0;
+        }
     }
     %orig(contentInset);
 }
 
 - (void)setScrollIndicatorInsets:(UIEdgeInsets)scrollIndicatorInsets {
+    if (DKCommentBarMode() == DKDisplayModeShow && !gDKCommentListEverModified) {
+        %orig(scrollIndicatorInsets);
+        return;
+    }
     if ([objc_getAssociatedObject(self, &kListApplyingIndicatorInsetKey) boolValue]) {
         %orig(scrollIndicatorInsets);
         return;
@@ -502,13 +542,17 @@ static void DKSetCommentEditing(AWECommentContainerViewController *controller, B
         objc_setAssociatedObject(self, &kListNativeIndicatorInsetKey,
                                  [NSValue valueWithUIEdgeInsets:scrollIndicatorInsets],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (DKCommentControllerShouldFill(controller)) scrollIndicatorInsets.bottom = 0.0;
+        if (DKCommentControllerShouldFill(controller)) {
+            gDKCommentListEverModified = YES;
+            scrollIndicatorInsets.bottom = 0.0;
+        }
     }
     %orig(scrollIndicatorInsets);
 }
 
 - (void)layoutSubviews {
     %orig;
+    if (DKCommentBarMode() == DKDisplayModeShow && !gDKCommentListEverModified) return;
     AWECommentContainerViewController *controller = DKCommentControllerForView(self);
     BOOL forgetState = controller && (DKCommentBarMode() == DKDisplayModeShow || !DKCommentControllerIsStandard(controller));
     DKApplyCommentListState(self, forgetState);

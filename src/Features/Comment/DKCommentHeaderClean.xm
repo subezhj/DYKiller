@@ -102,7 +102,19 @@ static char kDKHeaderCountPinKey;
 
 // 以下状态只在主线程读写。
 static BOOL gDKHeaderInternalWrite;
+static BOOL gDKHeaderHasHiddenTabs;
 static NSUInteger gDKHeaderPinnedLabels;
+
+static BOOL DKHeaderTopTagsActiveCached(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sActive = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sActive = DKCommentTopTagsActive();
+        sEpoch = epoch;
+    }
+    return sActive;
+}
 static NSUInteger gDKHeaderHiddenBlocked;
 static NSUInteger gDKHeaderFramePinned;
 static NSUInteger gDKHeaderTabFilters;
@@ -531,6 +543,7 @@ static void DKHeaderMarkTabs(id owner, id section, UIView *view) {
             index++;
         }
     }
+    if (matched && hidden.count > 0) gDKHeaderHasHiddenTabs = YES;
     objc_setAssociatedObject(view, &kDKHeaderHiddenTabsKey, matched ? [hidden copy] : [NSIndexSet indexSet], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     DKHeaderFadeTabs((IESSegmentedControl *)view);
     if (!matched) objc_setAssociatedObject(view, &kDKHeaderHiddenTabsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -669,7 +682,7 @@ NSString *DKCommentHeaderStatus(void) {
 %hook DKHeaderComponentContainer
 - (void)didRender {
     %orig;
-    if (DKCommentTopTagsActive()) DKHeaderNoteMount([self mountedView]);
+    if (DKHeaderTopTagsActiveCached()) DKHeaderNoteMount([self mountedView]);
 }
 %end
 %end
@@ -720,14 +733,15 @@ NSString *DKCommentHeaderStatus(void) {
 %hook IESSegmentedControl
 - (void)layoutSubviews {
     %orig;
-    DKHeaderFadeTabs(self);
+    if (gDKHeaderHasHiddenTabs) DKHeaderFadeTabs(self);
 }
 - (void)updateSelectedItemWithIndex:(NSInteger)index animated:(BOOL)animated {
     %orig;
-    DKHeaderFadeTabs(self);
+    if (gDKHeaderHasHiddenTabs) DKHeaderFadeTabs(self);
 }
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collection cellForItemAtIndexPath:(NSIndexPath *)path {
     UICollectionViewCell *cell = %orig;
+    if (!gDKHeaderHasHiddenTabs) return cell;
     NSIndexSet *indexes = objc_getAssociatedObject(self, &kDKHeaderHiddenTabsKey);
     if (indexes) DKAdjustFade(cell.contentView, [indexes containsIndex:path.item] ? 0.0 : 1.0, CGSizeZero);
     return cell;

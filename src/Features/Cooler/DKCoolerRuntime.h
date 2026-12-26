@@ -82,6 +82,10 @@ uint64_t DKCoolerM3SingleStreamFallbackCount(void);
 uint64_t DKCoolerM3PreloadTrimmedCount(void);
 uint64_t DKCoolerM3PreloadSkippedCount(void);
 
+/// 仅在用户主动点击诊断导出时执行只读 ObjC 运行时扫描（零 Hook），
+/// 将当前抖音版本的视频预加载 / Forest / Gecko / 小程序预载真实类名与方法签名写入 Documents/DYKillerPerf/preload_probe_4160.txt。
+void DKCoolerExportPreloadProbeAsync(void (^completion)(NSString *summary));
+
 /// 判断目标字符串是否命中纯非核心杂项黑名单（不含团购/收银台，供 M4 与 M6 共用）。
 BOOL DKCoolerIsNonCoreJunkTarget(NSString *target);
 

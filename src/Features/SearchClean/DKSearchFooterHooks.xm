@@ -24,9 +24,17 @@
 
 static char kDKSearchFooterTarget;
 static char kDKSearchFooterOriginalHidden;
+static BOOL gDKSearchFooterEverManaged = NO;
 
 static BOOL DKSearchRemoveFooter(void) {
-    return DKPrefBool(DKKeySearchRemoveAllRanks) || DKPrefBool(DKKeySearchRemoveRankFooter);
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sRemove = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sRemove = DKPrefBool(DKKeySearchRemoveAllRanks) || DKPrefBool(DKKeySearchRemoveRankFooter);
+        sEpoch = epoch;
+    }
+    return sRemove;
 }
 
 // 按卡片配置内容识别中间页；榜单模板路径判据并存。
@@ -42,6 +50,7 @@ static void DKSearchApplyFooter(LynxUI *ui) {
     NSNumber *original = objc_getAssociatedObject(view, &kDKSearchFooterOriginalHidden);
     if (remove) {
         if (!original) objc_setAssociatedObject(view, &kDKSearchFooterOriginalHidden, @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        gDKSearchFooterEverManaged = YES;
         view.hidden = YES;
     } else if (original) {
         if (view.hidden) view.hidden = original.boolValue;
@@ -52,17 +61,21 @@ static void DKSearchApplyFooter(LynxUI *ui) {
 %hook LynxUI
 - (void)setAccessibilityLabel:(NSString *)label requestReset:(BOOL)reset {
     %orig;
+    if (!DKSearchRemoveFooter() && !gDKSearchFooterEverManaged) return;
     BOOL target = [label isKindOfClass:NSString.class] && [label hasPrefix:@"查看完整"] &&
                   DKSearchFooterScope(self.context.rootView);
+    if (target) gDKSearchFooterEverManaged = YES;
     objc_setAssociatedObject(self, &kDKSearchFooterTarget, target ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (target || objc_getAssociatedObject(self.view, &kDKSearchFooterOriginalHidden)) DKSearchApplyFooter(self);
 }
 - (void)propsDidUpdate {
     %orig;
+    if (!gDKSearchFooterEverManaged) return;
     if (objc_getAssociatedObject(self, &kDKSearchFooterTarget)) DKSearchApplyFooter(self);
 }
 - (BOOL)shouldHitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (objc_getAssociatedObject(self, &kDKSearchFooterTarget) && DKSearchRemoveFooter()) return NO;
+    if (gDKSearchFooterEverManaged && DKSearchRemoveFooter() &&
+        objc_getAssociatedObject(self, &kDKSearchFooterTarget)) return NO;
     return %orig;
 }
 %end

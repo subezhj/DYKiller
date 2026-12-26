@@ -13,12 +13,34 @@
 - (BOOL)isVoiceSearchSugPagePosition:(long long)position;
 @end
 
+typedef struct {
+    BOOL anySource;
+    BOOL removeRanks;
+    BOOL removeVoice;
+} DKSearchHookPrefs;
+
+static DKSearchHookPrefs DKSearchCurrentHookPrefs(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static DKSearchHookPrefs sPrefs;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        BOOL history = DKPrefBool(DKKeySearchRemoveHistory);
+        BOOL guess = DKPrefBool(DKKeySearchRemoveGuess);
+        BOOL ranks = DKPrefBool(DKKeySearchRemoveAllRanks);
+        sPrefs.anySource = history || guess || ranks;
+        sPrefs.removeRanks = ranks;
+        sPrefs.removeVoice = DKPrefBool(DKKeySearchRemoveVoice);
+        sEpoch = epoch;
+    }
+    return sPrefs;
+}
+
 %group DKSearchRanks
 %hook AWESearchMiddleNATabViewComponent
 // 移除全部榜单时返回空模型，走原生零尺寸分支。
 + (id)filerTabDataModel:(id)viewModel {
     id model = %orig;
-    return DKPrefBool(DKKeySearchRemoveAllRanks) ? nil : model;
+    return DKSearchCurrentHookPrefs().removeRanks ? nil : model;
 }
 %end
 %end
@@ -27,21 +49,24 @@
 // Lynx 卡片的 abParams 与 settings 最终都经此交给 LynxView。
 %hook BDXLynxKitParams
 - (NSDictionary *)globalProps {
-    return DKSearchCleanGlobalProps(%orig, self.originURL);
+    NSDictionary *props = %orig;
+    if (!DKSearchCurrentHookPrefs().anySource) return props;
+    return DKSearchCleanGlobalProps(props, self.originURL);
 }
 %end
 
-// 原生中间页的各类型取值方法都汇到这里读取区块配置。
+// 原生中间页的各类型取值方法都汇到这里读取区块配置；全关态单次整数比较直接放行。
 %hook AWEBaseSettings
 - (id)objectForKeyPath:(NSString *)keyPath defaultValue:(id)defaultValue stable:(BOOL)stable {
     id value = %orig;
+    if (!DKSearchCurrentHookPrefs().anySource) return value;
     return [keyPath isEqualToString:DKSearchPageConfigKey] ? DKSearchCleanPageConfig(value) : value;
 }
 %end
 
 %hook AWESearchABTestServiceObjc
 + (BOOL)middlePageRankClose {
-    return DKPrefBool(DKKeySearchRemoveAllRanks) || %orig;
+    return DKSearchCurrentHookPrefs().removeRanks || %orig;
 }
 %end
 %end
@@ -49,7 +74,7 @@
 %group DKSearchVoice
 %hook AWEVoiceSearchManager
 - (BOOL)shouldHiddenWithPagePositionType:(long long)position {
-    if (DKPrefBool(DKKeySearchRemoveVoice) &&
+    if (DKSearchCurrentHookPrefs().removeVoice &&
         ([self isVoiceSearchMiddlePagePosition:position] || [self isVoiceSearchSugPagePosition:position])) return YES;
     return %orig;
 }

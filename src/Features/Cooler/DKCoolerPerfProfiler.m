@@ -93,6 +93,7 @@ void DKPerfRecordStackLayoutNs(uint64_t durationNs) {
 @interface DKPerfFrameMonitor : NSObject
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, assign) CFTimeInterval prevTimestamp;
+@property (nonatomic, assign) NSUInteger warmupFrames;
 - (void)start;
 - (void)pause;
 - (void)resume;
@@ -103,20 +104,24 @@ void DKPerfRecordStackLayoutNs(uint64_t durationNs) {
 - (void)start {
     if (self.displayLink) return;
     self.prevTimestamp = 0.0;
+    self.warmupFrames = 3;
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
     [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     self.displayLink = link;
 }
 - (void)pause {
     self.prevTimestamp = 0.0;
+    self.warmupFrames = 3;
     self.displayLink.paused = YES;
 }
 - (void)resume {
     self.prevTimestamp = 0.0;
+    self.warmupFrames = 3;
     self.displayLink.paused = NO;
 }
 - (void)stop {
     self.prevTimestamp = 0.0;
+    self.warmupFrames = 0;
     [self.displayLink invalidate];
     self.displayLink = nil;
 }
@@ -124,6 +129,10 @@ void DKPerfRecordStackLayoutNs(uint64_t durationNs) {
     CFTimeInterval ts = link.timestamp;
     CFTimeInterval prev = self.prevTimestamp;
     self.prevTimestamp = ts;
+    if (self.warmupFrames > 0) {
+        self.warmupFrames--;
+        return;
+    }
     if (prev <= 0.0 || ts <= prev) return;
     CFTimeInterval dt = ts - prev;
     if (dt > 2.0) return; // 过滤前后台切换或系统暂停造成的大间隔
@@ -1383,6 +1392,7 @@ static void DKStartProfilerOnMain(void) {
         atomic_store_explicit(&gDKPerfResigned, true, memory_order_release);
         atomic_store_explicit(&gDKMainHBInFlight, false, memory_order_release);
         [gDKFrameMonitor pause];
+        DKResetFrameAndLayoutCounters();
         if (!gDKPerfQueue) return;
         dispatch_async(gDKPerfQueue, ^{
             DKCancelTimerLocked();

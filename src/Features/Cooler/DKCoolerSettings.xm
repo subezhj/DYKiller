@@ -341,15 +341,38 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
                     return count ? [NSString stringWithFormat:@"已挂载 %u 个方法",count] : @"开启但未覆盖，透传";
                 };
                 NSString *summary = [NSString stringWithFormat:
-                    @"小程序：%@\nGecko：%@\nForest：%@\n最近保洁：%@\nALog /dev/null 拦截：%llu 次\nForest 预载拦截：%llu 次\n\n%@",
+                    @"版本：%@\n小程序：%@\nGecko：%@\nForest：%@\nM3 硬解过滤/单流兜底：%llu / %llu\nM3 预载裁剪/跳过：%llu / %llu\n最近保洁：%@\nALog /dev/null 拦截：%llu 次\nForest 预载拦截：%llu 次\n\n%@",
+                    DK_VERSION,
                     state(DKPrefBool(DKKeyCoolerMiniPreload),DKMiniHookCount()),
                     state(DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload),DKCoolerGeckoPreloadHookedMethodCount()),
                     state(DKPrefBool(DKKeyCoolerFilterGeckoChannels),DKCoolerForestHookedMethodCount()),
+                    (unsigned long long)DKCoolerM3BitrateFilteredCount(),
+                    (unsigned long long)DKCoolerM3SingleStreamFallbackCount(),
+                    (unsigned long long)DKCoolerM3PreloadTrimmedCount(),
+                    (unsigned long long)DKCoolerM3PreloadSkippedCount(),
                     DKCoolerLastCleanSummary(),
                     (unsigned long long)DKCoolerALogSinkHitCount(),
                     (unsigned long long)DKCoolerForestBlockedHitCount(),
                     DKCoolerDiagnosticSummary()];
-                DKCoolerPresentAlert(presenter, @"降温与减容 · 运行时命中", summary);
+                UIViewController *vc = presenter;
+                if (!vc) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"降温与减容 · 运行时命中"
+                                                                                   message:summary
+                                                                            preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"导出预载类探测"
+                                                              style:UIAlertActionStyleDefault
+                                                            handler:^(__unused UIAlertAction *act) {
+                        __weak UIViewController *weakVC = vc;
+                        DKCoolerExportPreloadProbeAsync(^(NSString *probeSummary) {
+                            DKCoolerPresentAlert(weakVC, @"只读预载类探测", probeSummary);
+                        });
+                    }]];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
+                                                              style:UIAlertActionStyleCancel
+                                                            handler:nil]];
+                    [vc presentViewController:alert animated:YES completion:nil];
+                });
             }
         );
         return DKSettingsWithoutBackup(item);

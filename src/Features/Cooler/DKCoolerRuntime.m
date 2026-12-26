@@ -2,6 +2,13 @@
 
 #import "DKCoolerRuntime.h"
 #import "DKHookLogger.h"
+#import <errno.h>
+#import <fcntl.h>
+#import <objc/runtime.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
 static NSMutableSet<NSString *> *DKCoolerInstalledKeys(void) {
     static NSMutableSet<NSString *> *keys;
@@ -360,4 +367,140 @@ NSString *DKCoolerDiagnosticSummary(void) {
         }
     });
     return [report copy];
+}
+
+#pragma mark - 只读 41.6.0 预加载类与方法签名探测（按需手动触发，零 Hook）
+
+static BOOL DKProbeNameMatchesAny(const char *name, const char *const *patterns, size_t count) {
+    if (!name || !name[0]) return NO;
+    for (size_t i = 0; i < count; i++) {
+        if (strcasestr(name, patterns[i]) != NULL) return YES;
+    }
+    return NO;
+}
+
+static void DKProbeAppendMethods(Class cls, BOOL isClassMethod, NSMutableArray<NSString *> *outMethods) {
+    static const char *const kSelPatterns[] = {
+        "preload", "prefetch", "poll", "addtask", "syncresource", "predownload", "starttask"
+    };
+    unsigned int mCount = 0;
+    Method *methods = class_copyMethodList(isClassMethod ? object_getClass(cls) : cls, &mCount);
+    if (!methods) return;
+    for (unsigned int i = 0; i < mCount && outMethods.count < 30; i++) {
+        const char *selName = sel_getName(method_getName(methods[i]));
+        if (!DKProbeNameMatchesAny(selName, kSelPatterns, sizeof(kSelPatterns) / sizeof(kSelPatterns[0]))) continue;
+        const char *enc = method_getTypeEncoding(methods[i]) ?: "";
+        [outMethods addObject:[NSString stringWithFormat:@"  %c %s   [%s]", isClassMethod ? '+' : '-', selName, enc]];
+    }
+    free(methods);
+}
+
+static BOOL DKProbeWriteAtomicText(NSString *content, NSString **relPathOut) {
+    NSString *home = NSHomeDirectory();
+    if (!home.length) return NO;
+    NSData *data = [content dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return NO;
+
+    int homeFD = open(home.fileSystemRepresentation, O_RDONLY | O_DIRECTORY);
+    if (homeFD < 0) return NO;
+    int docsFD = openat(homeFD, "Documents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    close(homeFD);
+    if (docsFD < 0) return NO;
+    if (mkdirat(docsFD, "DYKillerPerf", 0700) != 0 && errno != EEXIST) {
+        close(docsFD);
+        return NO;
+    }
+    int perfFD = openat(docsFD, "DYKillerPerf", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    close(docsFD);
+    if (perfFD < 0) return NO;
+
+    char tmpName[64];
+    snprintf(tmpName, sizeof(tmpName), ".probe_%u.tmp", (unsigned int)arc4random());
+    int tmpFD = openat(perfFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (tmpFD < 0) {
+        close(perfFD);
+        return NO;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    size_t len = data.length, written = 0;
+    BOOL ok = YES;
+    while (written < len) {
+        ssize_t n = write(tmpFD, bytes + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = NO;
+            break;
+        }
+        if (n == 0) { ok = NO; break; }
+        written += (size_t)n;
+    }
+    if (close(tmpFD) != 0) ok = NO;
+    if (ok) {
+        if (renameat(perfFD, tmpName, perfFD, "preload_probe_4160.txt") != 0) {
+            ok = NO;
+            unlinkat(perfFD, tmpName, 0);
+        }
+    } else {
+        unlinkat(perfFD, tmpName, 0);
+    }
+    close(perfFD);
+    if (ok && relPathOut) *relPathOut = @"Documents/DYKillerPerf/preload_probe_4160.txt";
+    return ok;
+}
+
+void DKCoolerExportPreloadProbeAsync(void (^completion)(NSString *summary)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            static const char *const kClassPatterns[] = {
+                "VideoPreload", "FeedPreload", "BSPreload", "TTVideoEnginePreload",
+                "PreloadManager", "AwemePreload",
+                "IESForest", "BDXForest", "BDXResourceLoader", "IESGurd",
+                "Morphling", "BDPPreload", "TMAPreload", "Unisus"
+            };
+            unsigned int classCount = 0;
+            Class *classes = objc_copyClassList(&classCount);
+            NSMutableArray<NSString *> *matchedBlocks = [NSMutableArray array];
+            NSUInteger totalMethods = 0;
+            NSUInteger scannedClasses = classCount;
+
+            if (classes) {
+                for (unsigned int i = 0; i < classCount && matchedBlocks.count < 140; i++) {
+                    const char *name = class_getName(classes[i]);
+                    if (!DKProbeNameMatchesAny(name, kClassPatterns, sizeof(kClassPatterns) / sizeof(kClassPatterns[0]))) continue;
+                    NSMutableArray<NSString *> *mLines = [NSMutableArray array];
+                    DKProbeAppendMethods(classes[i], NO, mLines);
+                    DKProbeAppendMethods(classes[i], YES, mLines);
+                    if (mLines.count == 0) continue;
+                    totalMethods += mLines.count;
+                    [mLines sortUsingSelector:@selector(compare:)];
+                    [matchedBlocks addObject:[NSString stringWithFormat:@"@class %s (%lu)\n%@",
+                                              name, (unsigned long)mLines.count,
+                                              [mLines componentsJoinedByString:@"\n"]]];
+                }
+                free(classes);
+            }
+
+            [matchedBlocks sortUsingSelector:@selector(compare:)];
+            NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+            NSMutableString *doc = [NSMutableString stringWithFormat:
+                @"# DYKiller Read-Only Preload Probe\n# App: %@ | Build: %@ | ScannedClasses: %lu | MatchedClasses: %lu | MatchedMethods: %lu\n\n",
+                appVer, DK_VERSION, (unsigned long)scannedClasses,
+                (unsigned long)matchedBlocks.count, (unsigned long)totalMethods];
+            [doc appendString:[matchedBlocks componentsJoinedByString:@"\n\n"]];
+            [doc appendString:@"\n"];
+
+            NSString *relPath = nil;
+            BOOL ok = DKProbeWriteAtomicText(doc, &relPath);
+            NSString *summary = ok
+                ? [NSString stringWithFormat:@"只读扫描完成（零 Hook）\n扫描类：%lu\n命中预载相关类：%lu\n命中候选方法：%lu\n大小：%.1f KB\n\n已导出至：\n%@",
+                   (unsigned long)scannedClasses, (unsigned long)matchedBlocks.count,
+                   (unsigned long)totalMethods, (double)doc.length / 1024.0, relPath]
+                : @"只读探测导出失败（无法写入 Documents/DYKillerPerf/preload_probe_4160.txt）。";
+
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(summary); });
+            }
+        }
+    });
 }
