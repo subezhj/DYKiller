@@ -1,0 +1,7 @@
+            DKKeyCoolerPreloadDepth: @[ DKKeyCoolerLimitPreload ],
+            DKKeyCoolerGeckoCleanLive: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoCleanMall: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoCleanExpired: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoLimitPreload: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoAutoManage: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoThresholdMB: @[ DKKeyCoolerGeckoMgrEnabled, DKKeyCoolerGeckoAutoManage ],

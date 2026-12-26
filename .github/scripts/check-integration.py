@@ -15,6 +15,22 @@ registrations = []
 all_text = "\n".join(sources.values())
 layout = (root / "src/Settings/DKSettingsLayout.m").read_text(encoding="utf-8")
 keys_text = (root / "src/Shared/DKKeys.h").read_text(encoding="utf-8")
+def expand_extension(text, directive, name):
+    marker = f'#{directive} "{name}.h"'
+    if text.count(marker) != 1:
+        errors.append(f"Expected exactly one extension include: {marker}")
+    return text.replace(marker, sources[root / f"src/Extensions/{name}.h"])
+
+layout = expand_extension(layout, "include", "DKExtensionPages")
+layout = expand_extension(layout, "include", "DKExtensionRequires")
+keys_text = expand_extension(keys_text, "import", "DKExtensionKeys")
+if re.search(r"DKKeyCommentTopRadius\s*:", layout):
+    errors.append("Comment radius must remain independent of glass settings")
+for suffix in ("SidebarApps", "SidebarUsers", "Like", "Comment", "Favorite", "Share"):
+    for part in (("",) if suffix.startswith("Sidebar") else ("Button", "Count")):
+        key = f"DKKeyExtHide{suffix}{part}"
+        if layout.count(f"DKRow({key},") != 1:
+            errors.append(f"Expected one visibility row for {key}")
 keys = re.findall(r"static NSString \*const (DKKey\w+)", keys_text)
 
 for path, text in sources.items():
