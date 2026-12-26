@@ -1255,10 +1255,14 @@ static void DKEnhanceVideoBottomGradient(UIView *view) {
 - (void)layoutSubviews {
     %orig;
 
+    // 必须用未受 transform 影响的几何（DKIdentityFrameInSuperview），
+    // 否则拉伸后 self.frame 变高 → 下一轮判定不满足 → 还原 transform → 再次满足，形成主线程死循环。
+    CGRect identityFrame = DKIdentityFrameInSuperview(self);
+
     // 如果开启了「非全屏自定义背景」，且当前渐变属于贴底压暗层（minY > 400 或 height > 200），强制隐藏防暗块断层
     NSInteger customStyle = DKChromeCurrentPrefs().customBackdrop;
     if (customStyle > 0) {
-        if (CGRectGetMinY(self.frame) > 400.0 || CGRectGetHeight(self.bounds) > 200.0) {
+        if (CGRectGetMinY(identityFrame) > 400.0 || CGRectGetHeight(self.bounds) > 200.0) {
             self.hidden = YES;
             return;
         }
@@ -1289,16 +1293,15 @@ static void DKEnhanceVideoBottomGradient(UIView *view) {
         }
     }
 
-    // ② 图文/实况新列表控制器下的 AWEGradientView（贴底压暗层），跟随全屏自动延展至屏幕满高
+    // ② 图文/实况新列表控制器下的 AWEGradientView（贴底压暗层），仅在确认属于 Feed 全屏 Cell 时延展，
+    // 绝不对团购/商城等非 Feed 页面（DKFullCellHeight <= 0）按屏幕高度兜底拉伸。
     if (DKVideoFullscreenOn() && !merge) {
         UIView *parent = self.superview;
-        if (parent && CGRectGetMinY(self.frame) > 100.0) {
+        CGFloat top = CGRectGetMinY(identityFrame);
+        CGFloat bottom = CGRectGetMaxY(identityFrame);
+        if (parent && top > 100.0) {
             CGFloat full = DKFullCellHeight(self);
-            if (full <= 0.0) {
-                full = [UIScreen mainScreen].bounds.size.height;
-            }
-            CGFloat top = CGRectGetMinY(self.frame);
-            if (full > CGRectGetMaxY(self.frame) + kDKSignatureTolerance) {
+            if (full > bottom + kDKSignatureTolerance) {
                 if (DKApplyVerticalStretch(self, &kDKVideoGradientTransformKey, top, full)) {
                     [gDKManagedVisualViews addObject:self];
                     return;
