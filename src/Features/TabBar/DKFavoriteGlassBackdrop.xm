@@ -1,7 +1,6 @@
 //
 //  DKFavoriteGlassBackdrop.xm
-//  收藏页的嵌套 Tab 内容只到 605pt，喜欢页列表则铺满 874pt；团购列表底边也停在 799pt。
-//  悬浮玻璃底栏开启时只对这两条已验证结构补一个底栏高度。
+//  收藏和逛逛每个视图只尝试延伸一次，宿主重排后直接沿用宿主尺寸。
 //  精选内容本身已是 874pt，不改 frame，只由 DKGlassTabBar 隐藏外层 SkinView。
 //
 
@@ -13,12 +12,11 @@
 static char kDKFavoriteFrameKey;
 
 static void DKSetFavoriteExtendedFrame(UIView *view, CGRect frame) {
-    if (!objc_getAssociatedObject(view, &kDKFavoriteFrameKey)) {
-        objc_setAssociatedObject(view, &kDKFavoriteFrameKey,
-                                 [NSValue valueWithCGRect:view.frame],
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (!CGRectEqualToRect(view.frame, frame)) view.frame = frame;
+    if (objc_getAssociatedObject(view, &kDKFavoriteFrameKey)) return;
+    objc_setAssociatedObject(view, &kDKFavoriteFrameKey,
+                             [NSValue valueWithCGRect:view.frame],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    view.frame = frame;
 }
 
 static void DKRestoreFavoriteFrames(UIView *root) {
@@ -28,9 +26,9 @@ static void DKRestoreFavoriteFrames(UIView *root) {
         [pending removeLastObject];
         NSValue *stored = objc_getAssociatedObject(view, &kDKFavoriteFrameKey);
         if (stored) {
-            view.frame = stored.CGRectValue;
             objc_setAssociatedObject(view, &kDKFavoriteFrameKey, nil,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (!CGRectEqualToRect(view.frame, stored.CGRectValue)) view.frame = stored.CGRectValue;
         }
         [pending addObjectsFromArray:view.subviews];
     }
@@ -88,59 +86,16 @@ static void DKExtendFavoriteContent(UIView *root) {
 
 %end
 
-static char kDKGrouponFrameKey;
-
-static void DKExtendGrouponContent(UIView *root) {
-    UITabBar *glass = DKGlassTabBarCurrent();
-    Class collectionClass = NSClassFromString(@"AWEGrouponC2CollectionView");
-    if (!root || !collectionClass) return;
-
-    NSMutableArray<UIView *> *pending = [NSMutableArray arrayWithObject:root];
-    while (pending.count) {
-        UIView *view = pending.lastObject;
-        [pending removeLastObject];
-        if (![view isKindOfClass:collectionClass]) {
-            [pending addObjectsFromArray:view.subviews];
-            continue;
-        }
-
-        NSValue *stored = objc_getAssociatedObject(view, &kDKGrouponFrameKey);
-        if (!glass) {
-            if (stored) view.frame = stored.CGRectValue;
-            objc_setAssociatedObject(view, &kDKGrouponFrameKey, nil,
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            return;
-        }
-        if (!stored) {
-            stored = [NSValue valueWithCGRect:view.frame];
-            objc_setAssociatedObject(view, &kDKGrouponFrameKey, stored,
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        CGRect frame = stored.CGRectValue;
-        CGFloat rootHeight = CGRectGetHeight(root.bounds);
-        CGFloat barHeight = CGRectGetHeight(glass.bounds);
-        if (fabs(CGRectGetMaxY(frame) - (rootHeight - barHeight)) <= 1.0) {
-            frame.size.height += barHeight;
-            if (!CGRectEqualToRect(view.frame, frame)) {
-                view.frame = frame;
-                DKPerfRecordDiagMetric(DKPerfDiagGrouponC2Write, 0);
-            }
-        }
-        return;
-    }
-}
-
+// 顶部团购只记录布局耗时。改写列表高度会与宿主布局反复互相触发。
 %hook AWEGrouponC2ContainerViewController
 
 - (void)viewWillLayoutSubviews {
     if (!DKPerfIsEnabled()) {
         %orig;
-        DKExtendGrouponContent([(UIViewController *)self viewIfLoaded]);
         return;
     }
     uint64_t t0 = DKPerfNowNs();
     %orig;
-    DKExtendGrouponContent([(UIViewController *)self viewIfLoaded]);
     DKPerfRecordDiagMetric(DKPerfDiagGrouponC2Layout, DKPerfNowNs() - t0);
 }
 
@@ -159,23 +114,22 @@ static void DKExtendHangoutContent(UIView *root) {
         [pending removeLastObject];
         if ([view isKindOfClass:collectionClass]) {
             NSValue *stored = objc_getAssociatedObject(view, &kDKHangoutFrameKey);
-            if (!glass) {
-                if (stored) view.frame = stored.CGRectValue;
+            if (stored) {
+                if (glass) return;
                 objc_setAssociatedObject(view, &kDKHangoutFrameKey, nil,
                                          OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (!CGRectEqualToRect(view.frame, stored.CGRectValue)) view.frame = stored.CGRectValue;
                 return;
             }
-            if (!stored) {
-                stored = [NSValue valueWithCGRect:view.frame];
-                objc_setAssociatedObject(view, &kDKHangoutFrameKey, stored,
-                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            CGRect frame = stored.CGRectValue;
+            if (!glass) return;
+            CGRect frame = view.frame;
             CGFloat rootHeight = CGRectGetHeight(root.bounds);
             CGFloat barHeight = CGRectGetHeight(glass.bounds);
-            if (fabs(CGRectGetMaxY(frame) - (rootHeight - barHeight)) <= 1.0) {
+            if (barHeight > 0.0 && fabs(CGRectGetMaxY(frame) - (rootHeight - barHeight)) <= 1.0) {
+                objc_setAssociatedObject(view, &kDKHangoutFrameKey, [NSValue valueWithCGRect:frame],
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 frame.size.height += barHeight;
-                if (!CGRectEqualToRect(view.frame, frame)) view.frame = frame;
+                view.frame = frame;
             }
             return;
         }
