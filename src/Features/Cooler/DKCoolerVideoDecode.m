@@ -345,9 +345,87 @@ static void DKCoolerHookArrayPreload2Args(NSString *mod, NSString *clsName, NSSt
     }
 }
 
+static void DKCoolerHookIntegerGetterCap(NSString *mod, NSString *clsName, NSString *selName, BOOL isClassMethod, BOOL zeroWhenLimited) {
+    Class cls = NSClassFromString(clsName);
+    if (!cls) return;
+    SEL sel = NSSelectorFromString(selName);
+    Method m = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 2) return;
+    char retType[16] = {0};
+    method_getReturnType(m, retType, sizeof(retType));
+    if (retType[0] != 'q' && retType[0] != 'Q' && retType[0] != 'i' && retType[0] != 'I') return;
+
+    __block IMP origIMP = NULL;
+    id block = ^NSInteger(id self) {
+        NSInteger orig = origIMP ? ((NSInteger (*)(id, SEL))origIMP)(self, sel) : 0;
+        if (!DKCoolerLimitPreloadCached()) return orig;
+        NSInteger cap = zeroWhenLimited ? 0 : (NSInteger)DKCoolerMaxPreloadDepthCached();
+        if (orig > cap) {
+            atomic_fetch_add_explicit(cap == 0 ? &gDKM3PreloadSkippedCount : &gDKM3PreloadTrimmedCount, 1, memory_order_relaxed);
+            return cap;
+        }
+        return orig;
+    };
+    if (isClassMethod) {
+        DKCoolerReplaceClassMethod(mod, clsName, sel, block, &origIMP);
+    } else {
+        DKCoolerReplaceInstanceMethod(mod, clsName, sel, block, &origIMP);
+    }
+}
+
+static void DKCoolerHookIntegerSetterCap(NSString *mod, NSString *clsName, NSString *selName) {
+    Class cls = NSClassFromString(clsName);
+    if (!cls) return;
+    SEL sel = NSSelectorFromString(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 3) return;
+    char retType[16] = {0};
+    char argType[16] = {0};
+    method_getReturnType(m, retType, sizeof(retType));
+    method_getArgumentType(m, 2, argType, sizeof(argType));
+    if (retType[0] != 'v') return;
+    if (argType[0] != 'q' && argType[0] != 'Q' && argType[0] != 'i' && argType[0] != 'I') return;
+
+    __block IMP origIMP = NULL;
+    DKCoolerReplaceInstanceMethod(mod, clsName, sel, ^(id self, NSInteger val) {
+        NSInteger target = val;
+        if (DKCoolerLimitPreloadCached()) {
+            NSInteger cap = (NSInteger)DKCoolerMaxPreloadDepthCached();
+            if (target > cap) {
+                atomic_fetch_add_explicit(cap == 0 ? &gDKM3PreloadSkippedCount : &gDKM3PreloadTrimmedCount, 1, memory_order_relaxed);
+                target = cap;
+            }
+        }
+        if (origIMP) ((void (*)(id, SEL, NSInteger))origIMP)(self, sel, target);
+    }, &origIMP);
+}
+
 static void DKInstallPreloadHooks(void) {
     NSString *mod = @"M3-PreloadLimit";
 
+    // 41.6.0 实测确认的原生并发上限与队列入口（零日志、零 fromIndex 越界风险）
+    DKCoolerHookIntegerGetterCap(mod, @"AFDFeedPreloader", @"maximumPreloadCount", NO, NO);
+    DKCoolerHookIntegerSetterCap(mod, @"AFDFeedPreloader", @"setMaximumPreloadCount:");
+    DKCoolerHookIntegerGetterCap(mod, @"AFDFeedPreloader", @"maximumPostPreloadCount", NO, NO);
+    DKCoolerHookIntegerSetterCap(mod, @"AFDFeedPreloader", @"setMaximumPostPreloadCount:");
+    DKCoolerHookArrayPreload1Arg(mod, @"AFDFeedPreloader", @"enqueuePreloadItems:", NO);
+    DKCoolerHookArrayPreload1Arg(mod, @"AFDFeedPreloader", @"prepareToPreloadWithPreloadItems:", NO);
+
+    DKCoolerHookIntegerGetterCap(mod, @"AWEInteractionPreloadManager", @"maxPreloadCount", NO, NO);
+    DKCoolerHookIntegerSetterCap(mod, @"AWEInteractionPreloadManager", @"setMaxPreloadCount:");
+
+    DKCoolerHookArrayPreload1Arg(mod, @"AWEMediumVideoPreloadManager", @"startPreloadVideos:", NO);
+    DKCoolerHookArrayPreload1Arg(mod, @"AWESearchVideoPreloadManager", @"preloadDoubleColumnVideosWithModels:", NO);
+
+    // 搜索广告视频预载：开启预载限流时直接归零跳过
+    DKCoolerHookIntegerGetterCap(mod, @"AWEGeneralSearchAdVideoPreloadMonadComp", @"maxPreloadCount", YES, YES);
+    DKCoolerHookVoidNoOp(mod, @"AWEGeneralSearchAdVideoPreloadMonadComp", @[ @"p_preloadVisibleAdVideos" ], NO, ^BOOL {
+        BOOL skip = DKCoolerLimitPreloadCached();
+        if (skip) atomic_fetch_add_explicit(&gDKM3PreloadSkippedCount, 1, memory_order_relaxed);
+        return skip;
+    });
+
+    // 保留通用候选以兼容其他版本（严格排除 preloadAwemeModels:fromIndex:）
     NSArray<NSString *> *preloadClasses = @[
         @"AWEVideoPreloadManager",
         @"AWEFeedPreloadManager",
@@ -357,7 +435,6 @@ static void DKInstallPreloadHooks(void) {
         @"TTVideoEnginePreloader",
         @"AWEFeedVideoPreloadManager",
     ];
-
     NSArray<NSString *> *oneArgSels = @[
         @"preloadVideos:",
         @"preloadAwemeModels:",
@@ -366,7 +443,6 @@ static void DKInstallPreloadHooks(void) {
         @"preloadWithModels:",
         @"startPreloadWithModels:",
     ];
-    // 已移除 preloadAwemeModels:fromIndex:：在未证实 fromIndex 为全局游标前绝不截断其数组参数，避免错预取或越界。
     NSArray<NSString *> *twoArgSels = @[
         @"preloadVideos:withPriority:",
         @"preloadVideos:forGroup:",
@@ -383,7 +459,6 @@ static void DKInstallPreloadHooks(void) {
             DKCoolerHookArrayPreload2Args(mod, cls, sel, YES);
         }
 
-        // 单条预载入口：当设为「暂停后台预载（0 条）」时直接跳过，避免后台抢占网络与磁盘。
         DKCoolerHookVoidNoOp(mod, cls, @[
             @"preloadVideoID:andVideoURL:preloadSize:group:",
             @"addTaskWithURL:key:preloadSize:",
@@ -402,7 +477,7 @@ static void DKInstallPreloadHooks(void) {
             return skip;
         });
     }
-    DKCoolerRecordNote(@"M3-Safety", @"已放行 preloadAwemeModels:fromIndex: 并保留单流 ByteVC2 引擎兜底");
+    DKCoolerRecordNote(@"M3-Safety", @"41.6.0 原生并发上限已接管；放行 fromIndex 并保留单流 ByteVC2 引擎兜底");
 }
 
 __attribute__((constructor))

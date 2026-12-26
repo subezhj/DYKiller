@@ -25,9 +25,14 @@ uint32_t DKCoolerForestHookedMethodCount(void) {
 }
 
 
+static void DKInstallM4VerifiedPreloadHooks(void);
+
 void DKCoolerRefreshGeckoFlags(void) {
     BOOL junk = DKPrefBool(DKKeyCoolerFilterGeckoChannels);
     atomic_store(&gDKFilterJunkEnabled,junk);
+    if (junk) {
+        dispatch_async(dispatch_get_main_queue(), ^{ DKInstallM4VerifiedPreloadHooks(); });
+    }
     DKCoolerGeckoRefreshPreloadFlag();
 }
 uint64_t DKCoolerForestBlockedHitCount(void) {
@@ -154,6 +159,43 @@ void DKForestRegistered(NSString *name) {
     atomic_fetch_add(&gDKCoolerForestHookedMethods,1);
 }
 
+#pragma mark - M4 41.6.0 实证纯广告与端侧 AI 后台预载拦截（零回调、零热日志、保护团购/POI/订单/支付/小荷）
+
+static void DKInstallM4VerifiedPreloadHooks(void) {
+    if (!DKCoolerFilterEnabled()) return;
+    NSString *mod = @"M4-PreloadFilter";
+    BOOL (^guard)(void) = ^BOOL {
+        if (!DKCoolerFilterEnabled()) return NO;
+        atomic_fetch_add_explicit(&gDKCoolerForestBlockedCount, 1, memory_order_relaxed);
+        return YES;
+    };
+
+    NSUInteger n = 0;
+    // 1. 端侧 AI 触发的 Forest 后台预载事件（不碰前台按需加载）
+    if ((n = DKCoolerHookVoidNoOp(mod, @"BDXForestKitManager", @[ @"didClientAIForestPreloadEventReceived:" ], YES, guard)) > 0) {
+        for (NSUInteger i = 0; i < n; i++) DKForestRegistered(@"BDXForestKitManager");
+    }
+    // 2. 纯广告 Lynx/Gecko/开屏后台预载（全部零回调 void / BOOL）
+    if ((n = DKCoolerHookBoolReturn(mod, @"AWEAdLynxGurdPreloadManager", @[ @"enableLynxGurdPreloadWithModel:" ], NO, NO, guard)) > 0) {
+        for (NSUInteger i = 0; i < n; i++) DKForestRegistered(@"AWEAdLynxGurdPreloadManager");
+    }
+    if ((n = DKCoolerHookVoidNoOp(mod, @"AWEAdLynxGurdPreloadManager", @[ @"syncResourcesWithModelListIfNeeded:" ], NO, guard)) > 0) {
+        for (NSUInteger i = 0; i < n; i++) DKForestRegistered(@"AWEAdLynxGurdPreloadManager");
+    }
+    if ((n = DKCoolerHookVoidNoOp(mod, @"AWEAdCardPreloadManager", @[ @"preloadAdCardWithModelIfNeeded:" ], NO, guard)) > 0) {
+        for (NSUInteger i = 0; i < n; i++) DKForestRegistered(@"AWEAdCardPreloadManager");
+    }
+    if ((n = DKCoolerHookVoidNoOp(mod, @"BDASplashPreloadManager", @[ @"preload", @"preloadWithData:", @"preloadWithModels:expireAds:" ], YES, guard)) > 0) {
+        for (NSUInteger i = 0; i < n; i++) DKForestRegistered(@"BDASplashPreloadManager");
+    }
+    if ((n = DKCoolerHookVoidNoOp(mod, @"BDARVGeckoPreloadManager", @[ @"preloadGeckoWithAppID:" ], NO, guard)) > 0) {
+        for (NSUInteger i = 0; i < n; i++) DKForestRegistered(@"BDARVGeckoPreloadManager");
+    }
+    if ((n = DKCoolerHookVoidNoOp(mod, @"BDASifPreloadManager", @[ @"initialGeckoPreloadInfo" ], YES, guard)) > 0) {
+        for (NSUInteger i = 0; i < n; i++) DKForestRegistered(@"BDASifPreloadManager");
+    }
+}
+
 #pragma mark - M5：EffectSDK 特效后台预取拦截
 
 static void DKInstallEffectSDKHooks(void) {
@@ -181,9 +223,13 @@ static void DKInstallEffectSDKHooks(void) {
 
 __attribute__((constructor))
 static void DKCoolerGeckoEffectInit(void) {
-    atomic_store(&gDKFilterJunkEnabled,DKPrefBool(DKKeyCoolerFilterGeckoChannels));
-    if (DKPrefBool(DKKeyCoolerBlockEffectSDK)) {
+    BOOL m4On = DKPrefBool(DKKeyCoolerFilterGeckoChannels);
+    atomic_store(&gDKFilterJunkEnabled, m4On);
+    if (m4On || DKPrefBool(DKKeyCoolerBlockEffectSDK)) {
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
-            object:nil queue:nil usingBlock:^(__unused NSNotification *note) { DKInstallEffectSDKHooks(); }];
+            object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+                if (DKCoolerFilterEnabled()) DKInstallM4VerifiedPreloadHooks();
+                DKInstallEffectSDKHooks();
+            }];
     }
 }

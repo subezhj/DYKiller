@@ -314,6 +314,98 @@ static BOOL DKInstallOptionalBatch(NSString *name, SEL sel, BOOL meta, BOOL mini
                 : DKCoolerReplaceInstanceMethod(module,name,sel,wrapper,&original);
 }
 
+// 41.6.0 实证确认的 M6 商城/直播后台预载与小程序静默预载挂钩（零热日志、严守团购/POI/订单/支付/主动打开红线）
+static void DKInstallVerified4160GeckoPreloadHooks(void) {
+    if (!atomic_load_explicit(&gDKGeckoPreloadLimitActive, memory_order_relaxed)) return;
+    NSString *mod = @"M6-GeckoPreloadLimit";
+
+    // 1. 商城 Gecko 后台预下载（自带 channelName 参数，严格放行订单/团购/POI/支付保护频道）
+    SEL mallPrefetchSel = NSSelectorFromString(@"triggerPrefetchWith:triggerSource:eventKey:channelName:accessKey:");
+    __block IMP origMallPrefetch = NULL;
+    if (DKCoolerReplaceInstanceMethod(mod, @"IESECMallGeckoPreloadManager", mallPrefetchSel,
+        ^(id self, id a1, id a2, id a3, id channelName, id accessKey) {
+            if (atomic_load_explicit(&gDKGeckoPreloadLimitActive, memory_order_relaxed)) {
+                BOOL protectedCh = [channelName isKindOfClass:NSString.class] && DKGeckoIsProtectedChannel((NSString *)channelName);
+                if (!protectedCh) {
+                    atomic_fetch_add_explicit(&gDKGeckoPreloadBlockedCount, 1, memory_order_relaxed);
+                    return;
+                }
+            }
+            if (origMallPrefetch) ((void (*)(id, SEL, id, id, id, id, id))origMallPrefetch)(self, mallPrefetchSel, a1, a2, a3, channelName, accessKey);
+        }, &origMallPrefetch)) {
+        atomic_fetch_add_explicit(&gDKGeckoPreloadHookedMethods, 1, memory_order_relaxed);
+    }
+
+    // 2. 商城后台资源预载与预解码（非保护场景跳过）
+    SEL mallSceneSel = NSSelectorFromString(@"triggerPreloadWithSceneName:");
+    __block IMP origMallScene = NULL;
+    if (DKCoolerReplaceInstanceMethod(mod, @"AWEECMallResourcePreloadManager", mallSceneSel,
+        ^(id self, id sceneName) {
+            if (atomic_load_explicit(&gDKGeckoPreloadLimitActive, memory_order_relaxed)) {
+                BOOL protectedScene = [sceneName isKindOfClass:NSString.class] && DKGeckoIsProtectedChannel((NSString *)sceneName);
+                if (!protectedScene) {
+                    atomic_fetch_add_explicit(&gDKGeckoPreloadBlockedCount, 1, memory_order_relaxed);
+                    return;
+                }
+            }
+            if (origMallScene) ((void (*)(id, SEL, id))origMallScene)(self, mallSceneSel, sceneName);
+        }, &origMallScene)) {
+        atomic_fetch_add_explicit(&gDKGeckoPreloadHookedMethods, 1, memory_order_relaxed);
+    }
+
+    SEL mallDecodeSel = NSSelectorFromString(@"preloadAndPreDecode:");
+    __block IMP origMallDecode = NULL;
+    if (DKCoolerReplaceInstanceMethod(mod, @"AWEECMallResourcePreloadManager", mallDecodeSel,
+        ^(id self, id arg) {
+            if (atomic_load_explicit(&gDKGeckoPreloadLimitActive, memory_order_relaxed)) {
+                BOOL protectedArg = [arg isKindOfClass:NSString.class] && DKGeckoIsProtectedChannel((NSString *)arg);
+                if (!protectedArg) {
+                    atomic_fetch_add_explicit(&gDKGeckoPreloadBlockedCount, 1, memory_order_relaxed);
+                    return;
+                }
+            }
+            if (origMallDecode) ((void (*)(id, SEL, id))origMallDecode)(self, mallDecodeSel, arg);
+        }, &origMallDecode)) {
+        atomic_fetch_add_explicit(&gDKGeckoPreloadHookedMethods, 1, memory_order_relaxed);
+    }
+
+    // 3. 直播多房间后台预载：走抖音原生内存压力降级口（返回 YES 即由宿主自行跳过后台预载）
+    NSUInteger liveHooks = DKCoolerHookBoolReturn(mod, @"IESLiveMultiRoomPreloadManager",
+        @[ @"forbidPreloadWithPressureMemory" ], NO, YES, ^BOOL {
+            if (!atomic_load_explicit(&gDKGeckoPreloadLimitActive, memory_order_relaxed)) return NO;
+            atomic_fetch_add_explicit(&gDKGeckoPreloadBlockedCount, 1, memory_order_relaxed);
+            return YES;
+        });
+    if (liveHooks > 0) atomic_fetch_add_explicit(&gDKGeckoPreloadHookedMethods, (uint32_t)liveHooks, memory_order_relaxed);
+}
+
+static void DKInstallVerified4160MiniPreloadHooks(void) {
+    if (!atomic_load_explicit(&gMiniEnabled, memory_order_relaxed)) return;
+    NSString *mod = @"MiniBackground";
+    BOOL (^guard)(void) = ^BOOL {
+        return atomic_load_explicit(&gMiniEnabled, memory_order_relaxed);
+    };
+
+    uint32_t added = 0;
+    // 仅拦截空闲定时、冷启后静默、小游戏后台 WebView 预载；绝不碰 Unisus 配置与用户主动点击打开（保护小荷医生等）
+    added += (uint32_t)DKCoolerHookVoidNoOp(mod, @"BDPIdlePreloadManager", @[ @"setupPreloadTimer" ], NO, guard);
+    added += (uint32_t)DKCoolerHookVoidNoOp(mod, @"BDPPreloadAfterLaunchService", @[
+        @"preparePreloadAfterLaunchForTimor",
+        @"realPreloadAfterLaunchForTimorWithDelayMpids:type:",
+        @"realPreloadAfterLaunchForTimorWithImmediateMpids:type:",
+    ], NO, guard);
+    added += (uint32_t)DKCoolerHookBoolReturn(mod, @"BDPPreloadUtils", @[ @"checkNeedForbidLowPreformancePreload" ], YES, YES, guard);
+    added += (uint32_t)DKCoolerHookBoolReturn(mod, @"BDPPreloadUtils", @[
+        @"shouldPreloadMixRuntimeOnDouyinStart",
+        @"shouldPreloadMixRuntimeOnNormalPreload",
+    ], YES, NO, guard);
+    added += (uint32_t)DKCoolerHookBoolReturn(mod, @"BDPStarkWebviewPreloadManager", @[ @"isGamePreloadAllowedByPerformanceDegrade" ], NO, NO, guard);
+    added += (uint32_t)DKCoolerHookVoidNoOp(mod, @"BDPStarkWebviewPreloadManager", @[ @"tryPreloadGamePage:type:" ], NO, guard);
+    added += (uint32_t)DKCoolerHookBoolReturn(mod, @"BDPWKGameWebviewPreloadManager", @[ @"isGamePreloadAllowedByPerformanceDegrade" ], NO, NO, guard);
+    added += (uint32_t)DKCoolerHookVoidNoOp(mod, @"BDPWKGameWebviewPreloadManager", @[ @"tryPreloadGamePage:type:" ], NO, guard);
+    if (added > 0) atomic_fetch_add_explicit(&gMiniMethods, added, memory_order_relaxed);
+}
+
 // Main-thread installation, bounded late-class retries, no global class scans.
 static void DKProbeOptionalBatches(BOOL mini, BOOL force) {
     static NSMutableSet *installed;
@@ -326,6 +418,13 @@ static void DKProbeOptionalBatches(BOOL mini, BOOL force) {
     if (!force && attempts[mini] >= 4) return;
     attempts[mini]++;
     if (!installed) installed = [NSMutableSet set];
+
+    if (mini) {
+        DKInstallVerified4160MiniPreloadHooks();
+    } else {
+        DKInstallVerified4160GeckoPreloadHooks();
+    }
+
     NSArray *classes = mini ? @[@"BDPPreloadManager",@"BDPPreDownloadManager",@"TMAPreloadManager",@"UnisusPreloadManager"]
         : @[@"IESGurdPollingManager",@"IESGurdLazyResourcesManager",@"IESForestKit",@"BDXForestKit",@"BDXResourceLoader"];
     NSArray *selectors = @[@"preloadBackgroundChannels:",@"prefetchBackgroundChannels:",@"preloadSilentChannels:"];
@@ -346,7 +445,7 @@ static void DKProbeOptionalBatches(BOOL mini, BOOL force) {
     uint32_t count = mini ? DKMiniHookCount() : DKCoolerGeckoPreloadHookedMethodCount();
     if (!mini && !atomic_load(&gDKGeckoPreloadLimitActive)) return;
     DKCoolerRecordNote(mini ? @"MiniBackground" : @"M6-GeckoPreloadLimit",
-        count ? [NSString stringWithFormat:@"已挂载 %u 个后台批量方法",count] : @"已开启，未覆盖兼容方法，透传");
+        count ? [NSString stringWithFormat:@"已挂载 %u 个后台预载方法",count] : @"已开启，未覆盖兼容方法，透传");
 }
 
 static void DKRefreshBatches(BOOL force) {
