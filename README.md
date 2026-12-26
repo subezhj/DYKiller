@@ -5,7 +5,7 @@
 - [reference/custom-beta153-20261019](https://github.com/subezhj/DYKiller/tree/reference/custom-beta153-20261019)：保留原版本 [`aff2417`](https://github.com/subezhj/DYKiller/commit/aff2417666c3f1e106f3c0eba2609bd688aa8771)，是**尚未合并上游更新的自定义版本**，用于参考和对照。
 - [codex/integrate-upstream-0.6.3](https://github.com/subezhj/DYKiller/tree/codex/integrate-upstream-0.6.3)：整合上游 0.6.3 并保留自定义功能的历史分支，版本号为 `0.6.3-custom1`。
 - [integrate-upstream-0.7.4](https://github.com/subezhj/DYKiller/tree/integrate-upstream-0.7.4)：基于 `codex/integrate-upstream-0.6.3` 继续整合上游 `0.7.4` 并保留自定义功能的分支，版本号为 `0.7.4-custom1`。
-- 当前分支已合入上游 `0.7.7`（版本号 `0.7.7-custom8`），修复 `DKJunkResourceBlocker` `UILynxView` 泛匹配与跨开关 OR 导致的团购无限转圈，并升级 M6 分级沙盒缓存管理（分类开关、扫描预览、手动/定期清理、清理记录，停止触碰 TTNet/MMKV/BDX/Gecko）。编译结果请查看 [GitHub Actions](https://github.com/subezhj/DYKiller/actions/workflows/build.yml)，运行效果仍需真机验证。
+- 当前分支已合入上游 `0.7.7`（版本号 `0.7.7-custom9`），新增独立「Gecko 动态资源管理」模块（默认关闭、持久化、频道占用扫描预览、直播/商城/旧版本分类开关、200 MB/24h 自动阈值与重建记录，永久保护 `.inactive` / 团购 / 订单 / 支付 / `gurd_internal_packages` / `TTNetDownloaderTopDir`）。编译结果请查看 [GitHub Actions](https://github.com/subezhj/DYKiller/actions/workflows/build.yml)，运行效果仍需真机验证。
 
 > DY测试版本 41.6.0
 

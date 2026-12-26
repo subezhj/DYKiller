@@ -622,6 +622,16 @@ static NSString *const DKKeyCoolerAutoCleanStorage     = @"DYKillerCoolerAutoCle
 static NSString *const DKKeyCoolerScanCache            = @"DYKillerCoolerScanCache";
 static NSString *const DKKeyCoolerCleanNow             = @"DYKillerCoolerCleanNow";
 static NSString *const DKKeyCoolerCleanHistory         = @"DYKillerCoolerCleanHistory";
+// M6-Gecko：独立 Gecko 动态资源管理（默认关闭、持久化，独立于常规 M6 保洁）
+static NSString *const DKKeyCoolerGeckoMgrEnabled      = @"DYKillerCoolerGeckoMgrEnabled";
+static NSString *const DKKeyCoolerGeckoCleanLive       = @"DYKillerCoolerGeckoCleanLive";
+static NSString *const DKKeyCoolerGeckoCleanMall       = @"DYKillerCoolerGeckoCleanMall";
+static NSString *const DKKeyCoolerGeckoCleanExpired    = @"DYKillerCoolerGeckoCleanExpired";
+static NSString *const DKKeyCoolerGeckoAutoManage      = @"DYKillerCoolerGeckoAutoManage";
+static NSString *const DKKeyCoolerGeckoThresholdMB     = @"DYKillerCoolerGeckoThresholdMB";
+static NSString *const DKKeyCoolerGeckoScan            = @"DYKillerCoolerGeckoScan";
+static NSString *const DKKeyCoolerGeckoCleanNow        = @"DYKillerCoolerGeckoCleanNow";
+static NSString *const DKKeyCoolerGeckoHistory         = @"DYKillerCoolerGeckoHistory";
 static NSString *const DKKeyCoolerRuntimeStatus        = @"DYKillerCoolerRuntimeStatus";
 // M7：轻量级进程内性能采样（默认关闭、不持久化、退出进程自动关闭）与导出动作
 static NSString *const DKKeyCoolerPerfProfiler         = @"DYKillerCoolerPerfProfiler";

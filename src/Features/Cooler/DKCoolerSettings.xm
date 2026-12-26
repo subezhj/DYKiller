@@ -2,6 +2,7 @@
 
 #import "DKCoolerRuntime.h"
 #import "DKCoolerStorageCleaner.h"
+#import "DKCoolerGeckoManager.h"
 #import "DKCoolerPerfProfiler.h"
 #import "DKKeys.h"
 #import "DKSettings.h"
@@ -197,6 +198,109 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
             @"最近 10 次",
             ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
                 DKCoolerPresentAlert(presenter, @"沙盒清理历史记录", DKCoolerCleanHistoryText());
+            }
+        );
+        return DKSettingsWithoutBackup(item);
+    });
+
+    // M6-Gecko：独立 Gecko 动态资源管理（默认关闭、持久化）
+    DKSettingsRegister(DKKeyCoolerGeckoMgrEnabled, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerGeckoMgrEnabled,
+            @"启用 Gecko 动态资源管理",
+            @"独立总开关（默认关闭）：关闭时零扫描、零拦截、零清理 Gecko。永久跳过 .inactive、gurd_internal_packages、TTNetDownloaderTopDir 与团购/POI/订单/支付/混合频道。"
+        );
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoCleanLive, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerGeckoCleanLive,
+            @"清理非核心直播动态资源",
+            @"仅清理已验证的 live_douyin_*、formatlive_* 与 z_live_lynx_template，优先走官方 IESGurd 接口，无法确认索引一致性时自动跳过。"
+        );
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoCleanMall, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerGeckoCleanMall,
+            @"清理非核心商城营销资源",
+            @"仅清理 ecom_mall_*、mall_channel_*、morphling_ecom_* 等商城营销频道，严格保留订单详情、团购与收银台频道。"
+        );
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoCleanExpired, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerGeckoCleanExpired,
+            @"清理过期旧版本目录（>24h）",
+            @"仅在同一非核心频道存在多个数字版本号且旧版本超过 24 小时未修改时清理旧版本，始终保留最新版本，绝不碰 .inactive。"
+        );
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoAutoManage, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerGeckoAutoManage,
+            @"退后台自动管理 Gecko（24h）",
+            @"仅当 gurd_cache 超过设定阈值且距上次满 24 小时时在后台按已选子项执行，切回前台立刻中止。"
+        );
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoThresholdMB, ^AWESettingItemModel *{
+        return DKMakeChoiceWithDefault(
+            DKKeyCoolerGeckoThresholdMB,
+            @"自动管理触发阈值",
+            @[ @"200 MB（推荐）", @"150 MB", @"300 MB", @"400 MB" ],
+            0
+        );
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoScan, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerGeckoScan,
+            @"扫描 Gecko 占用与预览",
+            @"只读",
+            ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
+                __weak UIViewController *weakPresenter = presenter;
+                DKCoolerGeckoScanPreview(^(unsigned long long reclaimableBytes, NSString *reportText) {
+                    UIViewController *vc = weakPresenter;
+                    if (!vc) return;
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Gecko 频道占用与清理预览"
+                                                                                   message:reportText
+                                                                            preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+                    if (reclaimableBytes > 0) {
+                        [alert addAction:[UIAlertAction actionWithTitle:@"按已选分类安全清理"
+                                                                  style:UIAlertActionStyleDestructive
+                                                                handler:^(__unused UIAlertAction *action) {
+                            DKCoolerGeckoRunClean(YES, ^(__unused unsigned long long freed, NSString *summary) {
+                                DKSettingsReloadCurrentPage();
+                                DKCoolerPresentAlert(vc, @"Gecko 清理完成", summary);
+                            });
+                        }]];
+                    }
+                    [vc presentViewController:alert animated:YES completion:nil];
+                });
+            }
+        );
+        return DKSettingsWithoutBackup(item);
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoCleanNow, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerGeckoCleanNow,
+            @"立即执行 Gecko 分类清理",
+            DKCoolerGeckoLastSummary(),
+            ^(AWESettingItemModel *row, UIViewController *presenter) {
+                __weak AWESettingItemModel *weakRow = row;
+                __weak UIViewController *weakPresenter = presenter;
+                DKCoolerGeckoRunClean(YES, ^(__unused unsigned long long freed, NSString *summary) {
+                    weakRow.detail = summary;
+                    DKSettingsReloadCurrentPage();
+                    DKCoolerPresentAlert(weakPresenter, @"Gecko 清理结果", summary);
+                });
+            }
+        );
+        return DKSettingsWithoutBackup(item);
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoHistory, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerGeckoHistory,
+            @"查看 Gecko 清理与重建记录",
+            @"最近 10 次",
+            ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
+                DKCoolerPresentAlert(presenter, @"Gecko 清理与重建记录", DKCoolerGeckoHistoryText());
             }
         );
         return DKSettingsWithoutBackup(item);

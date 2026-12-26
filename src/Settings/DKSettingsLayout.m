@@ -628,6 +628,19 @@ static NSArray<DKSettingsSection *> *DKBuildMain(void) {
             DKRow(DKKeyCoolerScanCache, @"ic_videosearch_outlined_20"),
             DKRow(DKKeyCoolerCleanNow, @"ic_trash_outlined_20"),
             DKRow(DKKeyCoolerCleanHistory, @"ic_text_outlined_20"),
+        ]),
+        DKSection(@"Gecko 动态资源管理（默认关闭）", @[
+            DKRow(DKKeyCoolerGeckoMgrEnabled, @"ic_module_outlined_20"),
+            DKRow(DKKeyCoolerGeckoCleanLive, @"ic_tv_outlined_20"),
+            DKRow(DKKeyCoolerGeckoCleanMall, @"ic_bag_outlined_20"),
+            DKRow(DKKeyCoolerGeckoCleanExpired, @"ic_trash_outlined_20"),
+            DKRow(DKKeyCoolerGeckoAutoManage, @"ic_gearsimplify_outlined_20"),
+            DKRow(DKKeyCoolerGeckoThresholdMB, @"ic_memorycard_outlined_20"),
+            DKRow(DKKeyCoolerGeckoScan, @"ic_videosearch_outlined_20"),
+            DKRow(DKKeyCoolerGeckoCleanNow, @"ic_trash_outlined_20"),
+            DKRow(DKKeyCoolerGeckoHistory, @"ic_text_outlined_20"),
+        ]),
+        DKSection(@"运行时诊断与性能采样", @[
             DKRow(DKKeyCoolerRuntimeStatus, @"ic_videosearch_outlined_20"),
             DKRow(DKKeyCoolerPerfProfiler, @"ic_speed_outlined_20"),
             DKRow(DKKeyCoolerPerfExport, @"ic_phonearrowup_outlined_20"),
@@ -765,6 +778,11 @@ NSArray<NSString *> *DKSettingsLayoutRequires(NSString *key) {
             DKKeyPublishLocationHexColor: @[ DKKeyPublishLocationColorEnabled ],
             DKKeyPublishLocationGradientColors: @[ DKKeyPublishLocationColorEnabled ],
             DKKeyCoolerPreloadDepth: @[ DKKeyCoolerLimitPreload ],
+            DKKeyCoolerGeckoCleanLive: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoCleanMall: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoCleanExpired: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoAutoManage: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoThresholdMB: @[ DKKeyCoolerGeckoMgrEnabled, DKKeyCoolerGeckoAutoManage ],
         };
     });
     return (key ? requires[key] : nil) ?: @[];
