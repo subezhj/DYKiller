@@ -216,16 +216,20 @@ void DKInteractionAppearanceApplyStack(AWEElementStackView *stack) {
 #pragma mark - 移除
 
 // 「移除」由 DKElementRowHiding 置 hidden 实现：隐藏行不参与命中，右侧栈按抖音原生排布收拢。
+#import "../../Extensions/DKVisibility.h"
+
 BOOL DKInteractionRowRemoved(UIView *row) {
+    BOOL individual = DKExtButtonRemovalEnabled();
     BOOL buttons = DKPrefDisplayMode(DKKeyInteractionDisplay) == DKDisplayModeRemove;
     BOOL avatar = DKPrefDisplayMode(DKKeyAvatarDisplay) == DKDisplayModeRemove;
     BOOL music = DKPrefDisplayMode(DKKeyMusicDisplay) == DKDisplayModeRemove;
-    if (!buttons && !avatar && !music) return NO;
+    if (!buttons && !avatar && !music && !individual) return NO;
 
     Class stackClass = NSClassFromString(@"AWEElementStackView");
     UIView *stack = row.superview;
     if (!stackClass || ![stack isKindOfClass:stackClass] || !DKInteractionIsRightStack((AWEElementStackView *)stack)) return NO;
     if (buttons && DKInteractionContainsClass(row, @"AWEFeedVideoButton")) return YES;
+    if (individual && DKExtRemoveButtonRow(row)) return YES;
     if (avatar && DKInteractionContainsClass(row, @"AWEPlayInteractionUserProfileContainerView")) return YES;
     return music && DKInteractionContainsClass(row, @"AWEMusicCoverButton");
 }

@@ -1,6 +1,8 @@
 #import "DouyinHeaders.h"
 #import "DKInteractionIconRules.h"
 #import "DKKeys.h"
+#import "DKVisibility.h"
+#import "DKPlaybackClean.h"
 #import "DKSettings.h"
 #import "DKUtils.h"
 #import <objc/runtime.h>
@@ -47,7 +49,15 @@ static void DKHideOwned(UIView *view, BOOL hide) {
     }
 }
 
-static void DKApplyVisibility(AWEFeedVideoButton *button) {
+static BOOL DKFavoriteMarker(NSString *value) {
+    if (![value isKindOfClass:NSString.class]) return NO;
+    NSString *s = value.lowercaseString;
+    return [s containsString:@"收藏"] || [s containsString:@"favorite"] ||
+           ([s containsString:@"collect"] && ![s containsString:@"collectionview"] &&
+            ![s containsString:@"collection_view"]);
+}
+
+static NSString *DKButtonKey(AWEFeedVideoButton *button, NSString **countKey) {
     NSString *whole = nil, *count = nil;
     switch (DKInteractionIconSlotForName(button.imageNameString)) {
         case DKInteractionIconLikeBefore: case DKInteractionIconLikeAfter:
@@ -62,17 +72,57 @@ static void DKApplyVisibility(AWEFeedVideoButton *button) {
             NSString *title = button.accessibilityLabel;
             if ([title isEqualToString:@"点赞"]) { whole = DKKeyExtHideLikeButton; count = DKKeyExtHideLikeCount; }
             if ([title isEqualToString:@"评论"]) { whole = DKKeyExtHideCommentButton; count = DKKeyExtHideCommentCount; }
-            if ([title isEqualToString:@"收藏"]) { whole = DKKeyExtHideFavoriteButton; count = DKKeyExtHideFavoriteCount; }
+            if (!whole && (DKFavoriteMarker(title) || DKFavoriteMarker(button.accessibilityIdentifier) || DKFavoriteMarker(button.imageNameString))) { whole = DKKeyExtHideFavoriteButton; count = DKKeyExtHideFavoriteCount; }
             if ([title isEqualToString:@"分享"]) { whole = DKKeyExtHideShareButton; count = DKKeyExtHideShareCount; }
         }
     }
+    if (countKey) *countKey = count;
+    return whole;
+}
+
+BOOL DKExtButtonRemovalEnabled(void) {
+    return DKPrefBool(DKKeyExtHideFavoriteButton) || DKPrefBool(DKKeyExtHideCommentButton) ||
+           DKPrefBool(DKKeyExtHideLikeButton) || DKPrefBool(DKKeyExtHideShareButton);
+}
+
+// Only collapse a dedicated row. Mixed rows keep their other controls.
+static BOOL DKFindSingleButton(UIView *view, AWEFeedVideoButton *__strong *found) {
+    if ([view isKindOfClass:%c(AWEFeedVideoButton)]) {
+        if (*found) return NO;
+        *found = (AWEFeedVideoButton *)view;
+        return YES;
+    }
+    if ([view isKindOfClass:%c(AWEPlayInteractionUserProfileContainerView)] ||
+        [view isKindOfClass:%c(AWEMusicCoverButton)]) return NO;
+    for (UIView *child in view.subviews)
+        if (!DKFindSingleButton(child, found)) return NO;
+    return YES;
+}
+
+BOOL DKExtRemoveButtonRow(UIView *row) {
+    AWEFeedVideoButton *button = nil;
+    if (![row isKindOfClass:%c(AWEBaseElementView)] || !DKFindSingleButton(row, &button) || !button) return NO;
+    NSString *key = DKButtonKey(button, NULL);
+    return key && DKPrefBool(key);
+}
+
+static NSHashTable<AWEFeedVideoButton *> *visibleButtons;
+static void DKApplyVisibility(AWEFeedVideoButton *button) {
+    NSString *count = nil;
+    NSString *whole = DKButtonKey(button, &count);
     BOOL hide = whole && DKPrefBool(whole), digits = count && DKPrefBool(count);
     if (hide || digits) {
         UIView *stack = button.superview;
         while (stack && ![stack isKindOfClass:%c(AWEElementStackView)]) stack = stack.superview;
         if (!stack || !DKPlayInteractionControllerForView(button)) hide = digits = NO;
     }
+    BOOL wasHidden = objc_getAssociatedObject(button, &kHiddenByExt) != nil;
     DKHideOwned(button, hide);
+    if (wasHidden != (objc_getAssociatedObject(button, &kHiddenByExt) != nil)) {
+        UIView *stack = button.superview;
+        while (stack && ![stack isKindOfClass:%c(AWEElementStackView)]) stack = stack.superview;
+        [stack setNeedsLayout];
+    }
     UILabel *label = [button respondsToSelector:@selector(label)] ? button.label : nil;
     if (![label isKindOfClass:UILabel.class] && [button respondsToSelector:@selector(buttonLabel)])
         label = button.buttonLabel;
@@ -83,9 +133,25 @@ static void DKApplyVisibility(AWEFeedVideoButton *button) {
 
 %hook AWEFeedVideoButton
 - (void)layoutSubviews { %orig; DKApplyVisibility(self); }
-- (void)didMoveToWindow { %orig; DKApplyVisibility(self); }
+- (void)didMoveToWindow {
+    %orig;
+    if (self.window) {
+        if (!visibleButtons) visibleButtons = [NSHashTable weakObjectsHashTable];
+        [visibleButtons addObject:self];
+    } else [visibleButtons removeObject:self];
+    DKApplyVisibility(self);
+}
 - (void)setImageNameString:(NSString *)name { %orig; DKApplyVisibility(self); }
 %end
+
+static AWESettingItemModel *DKVisibilitySwitch(NSString *key, NSString *title, NSString *detail) {
+    return DKSettingsOnChange(DKMakeSwitch(key, title, detail), ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (AWEFeedVideoButton *button in visibleButtons.allObjects) DKApplyVisibility(button);
+            DKPlaybackCleanRefresh();
+        });
+    });
+}
 
 %ctor {
     %init;
@@ -93,28 +159,28 @@ static void DKApplyVisibility(AWEFeedVideoButton *button) {
         %init(DKExtSidebar);
     }
     DKSettingsRegister(DKKeyExtHideLikeButton, ^AWESettingItemModel *{
-        return DKMakeSwitch(DKKeyExtHideLikeButton, @"隐藏点赞按钮", @"隐藏右侧按钮并禁用该点击入口，保留其他手势。");
+        return DKVisibilitySwitch(DKKeyExtHideLikeButton, @"隐藏点赞按钮", @"隐藏右侧按钮并禁用该点击入口，保留其他手势。");
     });
     DKSettingsRegister(DKKeyExtHideLikeCount, ^AWESettingItemModel *{
-        return DKMakeSwitch(DKKeyExtHideLikeCount, @"隐藏点赞数", @"保留图标与点击操作，切换视频后生效。");
+        return DKVisibilitySwitch(DKKeyExtHideLikeCount, @"隐藏点赞数", @"保留图标与点击操作，切换视频后生效。");
     });
     DKSettingsRegister(DKKeyExtHideCommentButton, ^AWESettingItemModel *{
-        return DKMakeSwitch(DKKeyExtHideCommentButton, @"隐藏评论按钮", @"隐藏右侧按钮并禁用该点击入口，保留其他手势。");
+        return DKVisibilitySwitch(DKKeyExtHideCommentButton, @"隐藏评论按钮", @"隐藏右侧按钮并禁用该点击入口，保留其他手势。");
     });
     DKSettingsRegister(DKKeyExtHideCommentCount, ^AWESettingItemModel *{
-        return DKMakeSwitch(DKKeyExtHideCommentCount, @"隐藏评论数", @"保留图标与点击操作，切换视频后生效。");
+        return DKVisibilitySwitch(DKKeyExtHideCommentCount, @"隐藏评论数", @"保留图标与点击操作，切换视频后生效。");
     });
     DKSettingsRegister(DKKeyExtHideFavoriteButton, ^AWESettingItemModel *{
-        return DKMakeSwitch(DKKeyExtHideFavoriteButton, @"隐藏收藏按钮", @"隐藏右侧按钮并禁用该点击入口，保留其他手势。");
+        return DKVisibilitySwitch(DKKeyExtHideFavoriteButton, @"隐藏收藏按钮", @"隐藏右侧按钮并禁用该点击入口，保留其他手势。");
     });
     DKSettingsRegister(DKKeyExtHideFavoriteCount, ^AWESettingItemModel *{
-        return DKMakeSwitch(DKKeyExtHideFavoriteCount, @"隐藏收藏数", @"保留图标与点击操作，切换视频后生效。");
+        return DKVisibilitySwitch(DKKeyExtHideFavoriteCount, @"隐藏收藏数", @"保留图标与点击操作，切换视频后生效。");
     });
     DKSettingsRegister(DKKeyExtHideShareButton, ^AWESettingItemModel *{
-        return DKMakeSwitch(DKKeyExtHideShareButton, @"隐藏分享按钮", @"隐藏右侧按钮并禁用该点击入口，保留其他手势。");
+        return DKVisibilitySwitch(DKKeyExtHideShareButton, @"隐藏分享按钮", @"隐藏右侧按钮并禁用该点击入口，保留其他手势。");
     });
     DKSettingsRegister(DKKeyExtHideShareCount, ^AWESettingItemModel *{
-        return DKMakeSwitch(DKKeyExtHideShareCount, @"隐藏分享数", @"保留图标与点击操作，切换视频后生效。");
+        return DKVisibilitySwitch(DKKeyExtHideShareCount, @"隐藏分享数", @"保留图标与点击操作，切换视频后生效。");
     });
     DKSettingsRegister(DKKeyExtHideSidebarApps, ^AWESettingItemModel *{
         return DKMakeSwitch(DKKeyExtHideSidebarApps, @"隐藏常用小程序", @"重新打开侧边栏生效，不删除使用记录。");
