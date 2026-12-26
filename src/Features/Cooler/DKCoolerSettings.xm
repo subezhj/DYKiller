@@ -102,30 +102,101 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
         return DKSettingsWithInfo(item, @"「仅预载 1 条」在省电降温与切视频流畅度之间最均衡；网络较慢时可选 2 条。");
     });
 
-    // M6-1：退后台安全保洁（24h 冷却，永久跳过草稿/登录态/IM）
-    DKSettingsRegister(DKKeyCoolerAutoCleanStorage, ^AWESettingItemModel *{
+    // M6-1：分类开关 — 过期日志与临时缓存
+    DKSettingsRegister(DKKeyCoolerCleanLogsTemp, ^AWESettingItemModel *{
         return DKMakeSwitch(
-            DKKeyCoolerAutoCleanStorage,
-            @"退后台自动安全保洁",
-            @"每 24 小时最多自动执行一次：清空 Pitaya/日志/特效缓存、按 LRU 限容播放与图片缓存、裁剪膨胀 MMKV；永久跳过未发布草稿（kAWEPublishLocalVideoStorageFolder）、登录态与 IM。"
+            DKKeyCoolerCleanLogsTemp,
+            @"清理过期日志与临时文件",
+            @"仅清理超过 10 分钟的非活跃历史归档日志（Library/alog/*/ready/）、临时实况缓存与旧埋点；保留活跃 mmap、近期性能诊断与所有业务数据。"
         );
     });
 
-    // M6-2：立即执行安全保洁
+    // M6-2：分类开关 — 视频与图片缓存限容
+    DKSettingsRegister(DKKeyCoolerCleanMediaCap, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerCleanMediaCap,
+            @"视频与图片缓存 LRU 限容",
+            @"按最后修改时间限容 TTPlayerCache（50 MB）、图片缓存（20 MB）与 cronet（10 MB）；绝不触碰 Gecko、TTNet、MMKV 与 BDX 订单快照。"
+        );
+    });
+
+    // M6-3：分类开关 — 深度清理（特效/模型/小程序，默认关闭）
+    DKSettingsRegister(DKKeyCoolerCleanDeepAssets, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerCleanDeepAssets,
+            @"深度清理特效/模型/小程序（默认关）",
+            @"谨慎开启：清理 Pitaya 模型、AR 特效包、模板与小程序缓存；永久跳过未发布草稿、登录态、IM、Gecko 与订单数据。"
+        );
+    });
+
+    // M6-4：可选定期退后台自动保洁（24h 冷却，仅清已选分类）
+    DKSettingsRegister(DKKeyCoolerAutoCleanStorage, ^AWESettingItemModel *{
+        return DKMakeSwitch(
+            DKKeyCoolerAutoCleanStorage,
+            @"退后台定期自动清理（24h）",
+            @"每 24 小时最多自动执行一次，且仅清理上方已勾选的分类；切回前台立刻中止清理循环，绝不拖慢热启动。"
+        );
+    });
+
+    // M6-5：扫描缓存预览
+    DKSettingsRegister(DKKeyCoolerScanCache, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerScanCache,
+            @"扫描缓存预览",
+            @"只读",
+            ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
+                __weak UIViewController *weakPresenter = presenter;
+                DKCoolerScanStoragePreview(^(unsigned long long selectedBytes, NSString *previewText) {
+                    UIViewController *vc = weakPresenter;
+                    if (!vc) return;
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"沙盒缓存扫描预览"
+                                                                                   message:previewText
+                                                                            preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+                    if (selectedBytes > 0) {
+                        [alert addAction:[UIAlertAction actionWithTitle:@"按已选分类清理"
+                                                                  style:UIAlertActionStyleDestructive
+                                                                handler:^(__unused UIAlertAction *action) {
+                            DKCoolerRunStorageClean(YES, ^(__unused unsigned long long freedBytes, NSString *summary) {
+                                DKSettingsReloadCurrentPage();
+                                DKCoolerPresentAlert(vc, @"手动清理完成", summary);
+                            });
+                        }]];
+                    }
+                    [vc presentViewController:alert animated:YES completion:nil];
+                });
+            }
+        );
+        return DKSettingsWithoutBackup(item);
+    });
+
+    // M6-6：立即手动清理（按已选分类）
     DKSettingsRegister(DKKeyCoolerCleanNow, ^AWESettingItemModel *{
         AWESettingItemModel *item = DKMakeAction(
             DKKeyCoolerCleanNow,
-            @"立即执行安全保洁",
+            @"立即手动清理（按已选分类）",
             DKCoolerLastCleanSummary(),
             ^(AWESettingItemModel *row, UIViewController *presenter) {
                 __weak AWESettingItemModel *weakRow = row;
                 __weak UIViewController *weakPresenter = presenter;
-                DKCoolerRunStorageCleanNow(^(__unused unsigned long long freedBytes, NSString *summary) {
+                DKCoolerRunStorageClean(YES, ^(__unused unsigned long long freedBytes, NSString *summary) {
                     weakRow.detail = summary;
                     DKSettingsReloadCurrentPage();
-                    DKCoolerPresentAlert(weakPresenter, @"安全保洁完成",
-                        [NSString stringWithFormat:@"%@\n\n已永久跳过未发布草稿、登录鉴权态与 IM 数据。", summary]);
+                    DKCoolerPresentAlert(weakPresenter, @"安全保洁结果", summary);
                 });
+            }
+        );
+        return DKSettingsWithoutBackup(item);
+    });
+
+    // M6-7：查看清理记录
+    DKSettingsRegister(DKKeyCoolerCleanHistory, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeAction(
+            DKKeyCoolerCleanHistory,
+            @"查看清理记录",
+            @"最近 10 次",
+            ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
+                DKCoolerPresentAlert(presenter, @"沙盒清理历史记录", DKCoolerCleanHistoryText());
             }
         );
         return DKSettingsWithoutBackup(item);

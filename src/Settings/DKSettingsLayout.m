@@ -620,9 +620,14 @@ static NSArray<DKSettingsSection *> *DKBuildMain(void) {
             DKRow(DKKeyCoolerLimitPreload, @"ic_speed_outlined_20"),
             DKRow(DKKeyCoolerPreloadDepth, @"ic_squaresplit_outlined_20"),
         ]),
-        DKSection(@"沙盒安全保洁与诊断", @[
+        DKSection(@"沙盒缓存管理与诊断", @[
+            DKRow(DKKeyCoolerCleanLogsTemp, @"ic_text_outlined_20"),
+            DKRow(DKKeyCoolerCleanMediaCap, @"ic_memorycard_outlined_20"),
+            DKRow(DKKeyCoolerCleanDeepAssets, @"ic_magic_outlined_20"),
             DKRow(DKKeyCoolerAutoCleanStorage, @"ic_trash_outlined_20"),
+            DKRow(DKKeyCoolerScanCache, @"ic_videosearch_outlined_20"),
             DKRow(DKKeyCoolerCleanNow, @"ic_trash_outlined_20"),
+            DKRow(DKKeyCoolerCleanHistory, @"ic_text_outlined_20"),
             DKRow(DKKeyCoolerRuntimeStatus, @"ic_videosearch_outlined_20"),
             DKRow(DKKeyCoolerPerfProfiler, @"ic_speed_outlined_20"),
             DKRow(DKKeyCoolerPerfExport, @"ic_phonearrowup_outlined_20"),

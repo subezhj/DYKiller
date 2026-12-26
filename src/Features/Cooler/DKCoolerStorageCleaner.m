@@ -1,12 +1,10 @@
-// DKCoolerStorageCleaner.m — M6：退后台安全保洁 + mtime LRU 限容 + MMKV 精准裁剪。
+// DKCoolerStorageCleaner.m — M6：分级沙盒缓存管理（仅清可验证过期日志/临时文件 + 视频图片 LRU 限容 + 可选深度清理）。
 //
-// 审核加固要点（P0 #5 + P1 #8）：
-// 1. 严禁删活库与活跃状态目录：移除 Library/.datairis、Library/SplashBoard/Snapshots、Library/Heimdallr；
-//    Library/alog 仅清理各子目录 ready/ 下的历史归档文件，绝不触碰正在 mmap 的 prepare/*.mmap2。
-// 2. M6 清理 gurd_cache 仅使用纯杂项黑名单（DKCoolerIsNonCoreJunkTarget），绝不删除团购/收银台频道；
-//    删除父目录改用 POSIX rmdir()（仅删空目录，杜绝递归误删保护子项）；路径校验解析符号链接。
-// 3. 单飞保护（atomic in-flight）+ 协作取消（expirationHandler 与切回前台 WillEnterForeground 立即中止清理循环），
-//    彻底消除退后台清理抢占磁盘 I/O 导致的热启动变慢。
+// 严格边界：
+// 1. 停止自动裁剪 TTNetDownloaderTopDir、MMKV、BDXBridgeStorage.plist 与 Gecko（gurd_cache）。
+// 2. 过期日志与临时文件仅清理 mtime 超过 10 分钟的历史文件，绝不触碰活跃文件、prepare/*.mmap2 与近期诊断（DYKillerPerf）。
+// 3. 深度清理（特效/模板/端侧模型/小程序）默认关闭，仅用户显式开启时生效。
+// 4. 单飞锁 + 切回前台/到期协作取消，彻底避免后台 I/O 拖慢热启动。
 
 #import "DKCoolerStorageCleaner.h"
 #import "DKCoolerRuntime.h"
@@ -15,14 +13,16 @@
 #import "DKHookLogger.h"
 #import <UIKit/UIKit.h>
 #import <stdatomic.h>
-#import <unistd.h>
 
 static NSString *const kDKCoolerLastCleanTimestampKey = @"DYKillerCoolerLastCleanTimestamp";
 static NSString *const kDKCoolerLastCleanSummaryKey   = @"DYKillerCoolerLastCleanSummary";
+static NSString *const kDKCoolerCleanHistoryKey       = @"DYKillerCoolerCleanHistoryV1";
 static const NSTimeInterval kDKCoolerCleanCooldown    = 24.0 * 3600.0;
+static const NSTimeInterval kDKCoolerExpiredAgeSec    = 600.0; // 仅清 10 分钟前已非活跃的过期日志/临时文件
 static const unsigned long long kDKCoolerMB           = 1024ULL * 1024ULL;
+static const NSUInteger kDKCoolerMaxHistoryCount      = 10;
 
-static atomic_bool gDKCleanInFlight = false;
+static atomic_bool gDKCleanInFlight  = false;
 static atomic_bool gDKCleanCancelled = false;
 
 static dispatch_queue_t DKCoolerCleanQueue(void) {
@@ -41,12 +41,12 @@ static inline BOOL DKCoolerCleanShouldAbort(void) {
 
 BOOL DKCoolerIsProtectedPath(NSString *path) {
     if (!path.length) return YES;
-    // 解析符号链接并标准化，防止通过 symlink 绕过保护白名单
     NSString *norm = [[path stringByResolvingSymlinksInPath] stringByStandardizingPath];
     static NSArray<NSString *> *protectedTokens;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         protectedTokens = @[
+            // 草稿 / 登录态 / IM / 风控 / 系统
             @"kAWEPublishLocalVideoStorageFolder",
             @"com.BDUGFlow.authentication.storage",
             @"passportStorage",
@@ -55,8 +55,17 @@ BOOL DKCoolerIsProtectedPath(NSString *path) {
             @"IMFTS",
             @"AWEFriends",
             @"com.apple.dyld",
-            @"mmkv.default",
             @"bd.turing",
+            // 严禁触碰的 Gecko / 下载器 / MMKV / BDX 订单快照 / 近期性能诊断 / 活跃 ALog mmap
+            @"gurd_cache",
+            @"gurd_internal_packages",
+            @"TTNetDownloaderTopDir",
+            @"/Documents/mmkv",
+            @"mmkv.default",
+            @"BDXBridgeStorage",
+            @"DYKillerPerf",
+            @".mmap",
+            @"/prepare/",
         ];
     });
     for (NSString *token in protectedTokens) {
@@ -72,55 +81,65 @@ static unsigned long long DKCoolerFileSizeAtPath(NSFileManager *fm, NSString *pa
     return [attrs fileSize];
 }
 
-// 安全清空目录内子项（支持协作取消、逐项复核白名单）。
-static unsigned long long DKCoolerClearDirectoryContents(NSFileManager *fm, NSString *dirPath) {
+static BOOL DKCoolerFileIsExpired(NSDictionary *attrs, NSDate *cutoffDate) {
+    if (!cutoffDate) return YES;
+    NSDate *mtime = attrs.fileModificationDate;
+    if (!mtime) return NO;
+    return [mtime compare:cutoffDate] == NSOrderedAscending;
+}
+
+#pragma mark - 分类 1：过期日志与临时缓存（仅清 mtime 超过 10 分钟的非活跃文件）
+
+static NSArray<NSString *> *DKCoolerLogsTempRelPaths(void) {
+    return @[
+        @"tmp/CommentLivePhotoConsumeCache",
+        @"Documents/shortvideouser/studio_log",
+        @"Documents/applog.tttracker",
+        @"Documents/BDUGLuckyCatPathName",
+    ];
+}
+
+static unsigned long long DKCoolerProcessExpiredFilesInDir(NSFileManager *fm,
+                                                           NSString *dirPath,
+                                                           NSDate *cutoffDate,
+                                                           BOOL dryRun,
+                                                           NSUInteger *fileCountOut) {
     if (DKCoolerCleanShouldAbort() || !dirPath.length || DKCoolerIsProtectedPath(dirPath)) return 0;
     BOOL isDir = NO;
     if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) return 0;
 
-    unsigned long long freed = 0;
-    NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:dirPath error:nil];
-    for (NSString *name in children) {
+    unsigned long long bytes = 0;
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:dirPath];
+    NSString *rel = nil;
+    while ((rel = [en nextObject])) {
         if (DKCoolerCleanShouldAbort()) break;
-        NSString *childPath = [dirPath stringByAppendingPathComponent:name];
-        if (DKCoolerIsProtectedPath(childPath)) continue;
-
-        BOOL childIsDir = NO;
-        if (![fm fileExistsAtPath:childPath isDirectory:&childIsDir]) continue;
-
-        unsigned long long itemBytes = 0;
-        if (childIsDir) {
-            NSDirectoryEnumerator *en = [fm enumeratorAtPath:childPath];
-            NSString *rel = nil;
-            BOOL containsProtected = NO;
-            while ((rel = [en nextObject])) {
-                if (DKCoolerCleanShouldAbort()) return freed;
-                NSString *sub = [childPath stringByAppendingPathComponent:rel];
-                if (DKCoolerIsProtectedPath(sub)) {
-                    containsProtected = YES;
-                    break;
-                }
-                itemBytes += DKCoolerFileSizeAtPath(fm, sub);
-            }
-            if (containsProtected) continue;
-        } else {
-            itemBytes = DKCoolerFileSizeAtPath(fm, childPath);
-        }
-
-        if ([fm removeItemAtPath:childPath error:nil]) {
-            freed += itemBytes;
+        NSString *fullPath = [dirPath stringByAppendingPathComponent:rel];
+        if (DKCoolerIsProtectedPath(fullPath)) continue;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
+        if (!attrs || ![attrs.fileType isEqualToString:NSFileTypeRegular]) continue;
+        if (!DKCoolerFileIsExpired(attrs, cutoffDate)) continue;
+        unsigned long long sz = [attrs fileSize];
+        if (dryRun) {
+            bytes += sz;
+            if (fileCountOut) (*fileCountOut)++;
+        } else if ([fm removeItemAtPath:fullPath error:nil]) {
+            bytes += sz;
+            if (fileCountOut) (*fileCountOut)++;
         }
     }
-    return freed;
+    return bytes;
 }
 
-// 仅清理 Library/alog/<instance>/ready/ 下的历史归档文件，绝不触碰 prepare/*.mmap2。
-static unsigned long long DKCoolerCleanALogReadyArchives(NSFileManager *fm, NSString *alogRoot) {
+static unsigned long long DKCoolerProcessALogReadyArchives(NSFileManager *fm,
+                                                           NSString *alogRoot,
+                                                           NSDate *cutoffDate,
+                                                           BOOL dryRun,
+                                                           NSUInteger *fileCountOut) {
     if (DKCoolerCleanShouldAbort() || !alogRoot.length) return 0;
     BOOL isDir = NO;
     if (![fm fileExistsAtPath:alogRoot isDirectory:&isDir] || !isDir) return 0;
 
-    unsigned long long freed = 0;
+    unsigned long long bytes = 0;
     NSArray<NSString *> *instances = [fm contentsOfDirectoryAtPath:alogRoot error:nil];
     for (NSString *inst in instances) {
         if (DKCoolerCleanShouldAbort()) break;
@@ -133,17 +152,37 @@ static unsigned long long DKCoolerCleanALogReadyArchives(NSFileManager *fm, NSSt
             if ([name rangeOfString:@"mmap" options:NSCaseInsensitiveSearch].location != NSNotFound) continue;
             NSString *filePath = [readyDir stringByAppendingPathComponent:name];
             if (DKCoolerIsProtectedPath(filePath)) continue;
-            unsigned long long sz = DKCoolerFileSizeAtPath(fm, filePath);
-            if ([fm removeItemAtPath:filePath error:nil]) {
-                freed += sz;
+            NSDictionary *attrs = [fm attributesOfItemAtPath:filePath error:nil];
+            if (!attrs || ![attrs.fileType isEqualToString:NSFileTypeRegular]) continue;
+            if (!DKCoolerFileIsExpired(attrs, cutoffDate)) continue;
+            unsigned long long sz = [attrs fileSize];
+            if (dryRun) {
+                bytes += sz;
+                if (fileCountOut) (*fileCountOut)++;
+            } else if ([fm removeItemAtPath:filePath error:nil]) {
+                bytes += sz;
+                if (fileCountOut) (*fileCountOut)++;
             }
         }
     }
-    return freed;
+    return bytes;
 }
 
-// 按 mtime 从最旧到最新删除文件，直到目录总占用 <= maxBytes（支持协作取消）。
-static unsigned long long DKCoolerTrimDirectoryLRU(NSFileManager *fm, NSString *dirPath, unsigned long long maxBytes) {
+#pragma mark - 分类 2：视频与图片缓存 LRU 限容
+
+static NSDictionary<NSString *, NSNumber *> *DKCoolerMediaLRUCaps(void) {
+    return @{
+        @"Library/Caches/TTPlayerCache": @(50ULL * kDKCoolerMB),
+        @"Library/Caches/com.bdimage.diskcache": @(20ULL * kDKCoolerMB),
+        @"Library/Caches/cronet": @(10ULL * kDKCoolerMB),
+    };
+}
+
+static unsigned long long DKCoolerProcessDirectoryLRU(NSFileManager *fm,
+                                                      NSString *dirPath,
+                                                      unsigned long long maxBytes,
+                                                      BOOL dryRun,
+                                                      NSUInteger *fileCountOut) {
     if (DKCoolerCleanShouldAbort() || !dirPath.length || DKCoolerIsProtectedPath(dirPath)) return 0;
     BOOL isDir = NO;
     if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) return 0;
@@ -157,15 +196,11 @@ static unsigned long long DKCoolerTrimDirectoryLRU(NSFileManager *fm, NSString *
         NSString *fullPath = [dirPath stringByAppendingPathComponent:rel];
         if (DKCoolerIsProtectedPath(fullPath)) continue;
         NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
-        if (!attrs || [attrs.fileType isEqualToString:NSFileTypeDirectory]) continue;
+        if (!attrs || ![attrs.fileType isEqualToString:NSFileTypeRegular]) continue;
         unsigned long long size = [attrs fileSize];
         NSDate *mtime = attrs.fileModificationDate ?: [NSDate distantPast];
         totalBytes += size;
-        [files addObject:@{
-            @"path": fullPath,
-            @"size": @(size),
-            @"mtime": mtime,
-        }];
+        [files addObject:@{ @"path": fullPath, @"size": @(size), @"mtime": mtime }];
     }
 
     if (totalBytes <= maxBytes || DKCoolerCleanShouldAbort()) return 0;
@@ -174,148 +209,212 @@ static unsigned long long DKCoolerTrimDirectoryLRU(NSFileManager *fm, NSString *
         return [(NSDate *)a[@"mtime"] compare:(NSDate *)b[@"mtime"]];
     }];
 
-    unsigned long long freed = 0;
+    unsigned long long reclaimed = 0;
     for (NSDictionary *entry in files) {
         if (totalBytes <= maxBytes || DKCoolerCleanShouldAbort()) break;
         NSString *path = entry[@"path"];
         unsigned long long size = [entry[@"size"] unsignedLongLongValue];
         if (DKCoolerIsProtectedPath(path)) continue;
-        if ([fm removeItemAtPath:path error:nil]) {
+        if (dryRun) {
             totalBytes = (totalBytes >= size) ? (totalBytes - size) : 0;
-            freed += size;
+            reclaimed += size;
+            if (fileCountOut) (*fileCountOut)++;
+        } else if ([fm removeItemAtPath:path error:nil]) {
+            totalBytes = (totalBytes >= size) ? (totalBytes - size) : 0;
+            reclaimed += size;
+            if (fileCountOut) (*fileCountOut)++;
         }
     }
-    return freed;
+    return reclaimed;
 }
 
-static unsigned long long DKCoolerTrimMMKVFileIfOversized(NSFileManager *fm,
-                                                          NSString *mmkvDir,
-                                                          NSString *fileName,
-                                                          unsigned long long thresholdBytes) {
-    if (DKCoolerCleanShouldAbort()) return 0;
-    NSString *dataPath = [mmkvDir stringByAppendingPathComponent:fileName];
-    if (DKCoolerIsProtectedPath(dataPath)) return 0;
-    if (![fm fileExistsAtPath:dataPath]) return 0;
+#pragma mark - 分类 3：深度清理（特效 / 模板 / 端侧模型 / 小程序，默认关闭）
 
-    unsigned long long size = DKCoolerFileSizeAtPath(fm, dataPath);
-    if (size <= thresholdBytes) return 0;
-
-    unsigned long long freed = 0;
-    if ([fm removeItemAtPath:dataPath error:nil]) {
-        freed += size;
-    }
-    NSString *crcPath = [dataPath stringByAppendingString:@".crc"];
-    if (!DKCoolerIsProtectedPath(crcPath) && [fm fileExistsAtPath:crcPath]) {
-        unsigned long long crcSize = DKCoolerFileSizeAtPath(fm, crcPath);
-        if ([fm removeItemAtPath:crcPath error:nil]) {
-            freed += crcSize;
-        }
-    }
-    return freed;
-}
-
-// 精准清理 Library/Preferences/BDXBridgeStorage.plist 中无 TTL 膨胀的营销/下单快照 Key（约 2.55 MB / 97.6%），
-// 经由 NSUserDefaults suite（cfprefsd）原子删除，绝不删除整个 plist，完整保留 AWE_LAST_VIDEO_* 等核心状态。
-static unsigned long long DKCoolerPruneBDXBridgeStorage(NSFileManager *fm, NSString *home) {
-    if (DKCoolerCleanShouldAbort()) return 0;
-    NSString *plistPath = [home stringByAppendingPathComponent:@"Library/Preferences/BDXBridgeStorage.plist"];
-    if (DKCoolerIsProtectedPath(plistPath) || ![fm fileExistsAtPath:plistPath]) return 0;
-
-    unsigned long long beforeSize = DKCoolerFileSizeAtPath(fm, plistPath);
-    if (beforeSize < 128ULL * 1024ULL) return 0; // 小于 128 KB 无需处理
-
-    NSUserDefaults *suite = [[NSUserDefaults alloc] initWithSuiteName:@"BDXBridgeStorage"];
-    if (!suite) return 0;
-
-    // P1-2：仅通过 cfprefsd（NSUserDefaults suite）删除已实证无 TTL 的 confirm_order_direct_show_data*，
-    // 绝不直接写盘覆盖 plist（避免与宿主/cfprefsd 读改写竞争），完整保留 AWE_LAST_VIDEO_* 与其余键。
-    if (!suite) return 0;
-    NSUInteger removedCount = 0;
-    NSDictionary<NSString *, id> *allKeys = [suite dictionaryRepresentation];
-    for (NSString *key in allKeys) {
-        if (DKCoolerCleanShouldAbort()) break;
-        if ([key hasPrefix:@"confirm_order_direct_show_data"]) {
-            [suite removeObjectForKey:key];
-            removedCount++;
-        }
-    }
-    if (removedCount == 0) return 0;
-
-    [suite synchronize];
-    unsigned long long afterSize = DKCoolerFileSizeAtPath(fm, plistPath);
-    return (beforeSize > afterSize) ? (beforeSize - afterSize) : 0;
-}
-
-static unsigned long long DKCoolerPerformCleanSync(NSString **summaryOut) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *home = NSHomeDirectory();
-    if (!home.length) return 0;
-
-    // 1. 直接清空目录（严格排除活 SQLite 库、SplashBoard、Heimdallr、alog/prepare）
-    NSArray<NSString *> *directClearRelPaths = @[
+static NSArray<NSString *> *DKCoolerDeepAssetRelPaths(void) {
+    return @[
         @"Library/Pitaya",
         @"Documents/com.bytedance.ies-effects",
         @"Documents/generic_template",
         @"Library/tma",
-        @"Documents/applog.tttracker",
-        @"Documents/BDUGLuckyCatPathName",
-        @"Documents/shortvideouser/studio_log",
-        @"tmp/CommentLivePhotoConsumeCache",
     ];
-    unsigned long long directFreed = 0;
-    for (NSString *rel in directClearRelPaths) {
+}
+
+static unsigned long long DKCoolerProcessDeepDir(NSFileManager *fm,
+                                                 NSString *dirPath,
+                                                 BOOL dryRun,
+                                                 NSUInteger *fileCountOut) {
+    if (DKCoolerCleanShouldAbort() || !dirPath.length || DKCoolerIsProtectedPath(dirPath)) return 0;
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) return 0;
+
+    unsigned long long bytes = 0;
+    NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:dirPath error:nil];
+    for (NSString *name in children) {
         if (DKCoolerCleanShouldAbort()) break;
-        directFreed += DKCoolerClearDirectoryContents(fm, [home stringByAppendingPathComponent:rel]);
+        NSString *childPath = [dirPath stringByAppendingPathComponent:name];
+        if (DKCoolerIsProtectedPath(childPath)) continue;
+
+        BOOL childIsDir = NO;
+        if (![fm fileExistsAtPath:childPath isDirectory:&childIsDir]) continue;
+
+        unsigned long long itemBytes = 0;
+        NSUInteger itemFiles = 0;
+        if (childIsDir) {
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:childPath];
+            NSString *rel = nil;
+            BOOL containsProtected = NO;
+            while ((rel = [en nextObject])) {
+                if (DKCoolerCleanShouldAbort()) return bytes;
+                NSString *sub = [childPath stringByAppendingPathComponent:rel];
+                if (DKCoolerIsProtectedPath(sub)) {
+                    containsProtected = YES;
+                    break;
+                }
+                NSDictionary *attrs = [fm attributesOfItemAtPath:sub error:nil];
+                if (attrs && [attrs.fileType isEqualToString:NSFileTypeRegular]) {
+                    itemBytes += [attrs fileSize];
+                    itemFiles++;
+                }
+            }
+            if (containsProtected) continue;
+        } else {
+            itemBytes = DKCoolerFileSizeAtPath(fm, childPath);
+            itemFiles = 1;
+        }
+
+        if (dryRun) {
+            bytes += itemBytes;
+            if (fileCountOut) *fileCountOut += itemFiles;
+        } else if ([fm removeItemAtPath:childPath error:nil]) {
+            bytes += itemBytes;
+            if (fileCountOut) *fileCountOut += itemFiles;
+        }
+    }
+    return bytes;
+}
+
+#pragma mark - 扫描预览与执行清理
+
+static void DKAppendCleanHistoryRecord(NSString *recordLine) {
+    if (!recordLine.length) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSArray *prev = [ud arrayForKey:kDKCoolerCleanHistoryKey];
+    NSMutableArray<NSString *> *list = [prev isKindOfClass:NSArray.class] ? [prev mutableCopy] : [NSMutableArray array];
+    [list insertObject:recordLine atIndex:0];
+    if (list.count > kDKCoolerMaxHistoryCount) {
+        [list removeObjectsInRange:NSMakeRange(kDKCoolerMaxHistoryCount, list.count - kDKCoolerMaxHistoryCount)];
+    }
+    [ud setObject:[list copy] forKey:kDKCoolerCleanHistoryKey];
+}
+
+void DKCoolerScanStoragePreview(void (^completion)(unsigned long long selectedReclaimBytes, NSString *previewText)) {
+    BOOL wantLogs  = DKPrefBool(DKKeyCoolerCleanLogsTemp);
+    BOOL wantMedia = DKPrefBool(DKKeyCoolerCleanMediaCap);
+    BOOL wantDeep  = DKPrefBool(DKKeyCoolerCleanDeepAssets);
+
+    dispatch_async(DKCoolerCleanQueue(), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *home = NSHomeDirectory();
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-kDKCoolerExpiredAgeSec];
+
+        NSUInteger logsFiles = 0, mediaFiles = 0, deepFiles = 0;
+        unsigned long long logsBytes = 0, mediaBytes = 0, deepBytes = 0;
+
+        for (NSString *rel in DKCoolerLogsTempRelPaths()) {
+            logsBytes += DKCoolerProcessExpiredFilesInDir(fm, [home stringByAppendingPathComponent:rel], cutoff, YES, &logsFiles);
+        }
+        logsBytes += DKCoolerProcessALogReadyArchives(fm, [home stringByAppendingPathComponent:@"Library/alog"], cutoff, YES, &logsFiles);
+
+        NSDictionary<NSString *, NSNumber *> *caps = DKCoolerMediaLRUCaps();
+        for (NSString *rel in caps) {
+            mediaBytes += DKCoolerProcessDirectoryLRU(fm, [home stringByAppendingPathComponent:rel], caps[rel].unsignedLongLongValue, YES, &mediaFiles);
+        }
+
+        for (NSString *rel in DKCoolerDeepAssetRelPaths()) {
+            deepBytes += DKCoolerProcessDeepDir(fm, [home stringByAppendingPathComponent:rel], YES, &deepFiles);
+        }
+
+        unsigned long long selectedTotal = (wantLogs ? logsBytes : 0) + (wantMedia ? mediaBytes : 0) + (wantDeep ? deepBytes : 0);
+        NSString *preview = [NSString stringWithFormat:
+            @"按当前开关可清理：%.2f MB\n\n"
+            @"• 过期日志/临时 [%@]：%.2f MB（%lu 文件）\n"
+            @"• 视频/图片限容 [%@]：%.2f MB（%lu 文件）\n"
+            @"• 深度资源/特效 [%@]：%.2f MB（%lu 文件）\n\n"
+            @"永久跳过：草稿箱、登录态、IM、Gecko、TTNet、MMKV、BDX 订单快照与近期性能报告。",
+            (double)selectedTotal / (double)kDKCoolerMB,
+            wantLogs  ? @"已选" : @"未选", (double)logsBytes  / (double)kDKCoolerMB, (unsigned long)logsFiles,
+            wantMedia ? @"已选" : @"未选", (double)mediaBytes / (double)kDKCoolerMB, (unsigned long)mediaFiles,
+            wantDeep  ? @"已选" : @"未选", (double)deepBytes  / (double)kDKCoolerMB, (unsigned long)deepFiles];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(selectedTotal, preview);
+        });
+    });
+}
+
+static unsigned long long DKCoolerPerformCleanSync(BOOL manual, NSString **summaryOut) {
+    BOOL wantLogs  = DKPrefBool(DKKeyCoolerCleanLogsTemp);
+    BOOL wantMedia = DKPrefBool(DKKeyCoolerCleanMediaCap);
+    BOOL wantDeep  = DKPrefBool(DKKeyCoolerCleanDeepAssets);
+
+    if (!wantLogs && !wantMedia && !wantDeep) {
+        if (summaryOut) *summaryOut = @"未勾选任何清理分类，请先开启「过期日志/临时」或「视频/图片限容」。";
+        return 0;
     }
 
-    // 1b. 仅清理 Library/alog/*/ready/ 归档日志（保留正在 mmap 的 prepare/*.mmap2）
-    if (!DKCoolerCleanShouldAbort()) {
-        directFreed += DKCoolerCleanALogReadyArchives(fm, [home stringByAppendingPathComponent:@"Library/alog"]);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *home = NSHomeDirectory();
+    if (!home.length) return 0;
+
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-kDKCoolerExpiredAgeSec];
+    unsigned long long logsFreed = 0, mediaFreed = 0, deepFreed = 0;
+
+    if (wantLogs && !DKCoolerCleanShouldAbort()) {
+        for (NSString *rel in DKCoolerLogsTempRelPaths()) {
+            if (DKCoolerCleanShouldAbort()) break;
+            logsFreed += DKCoolerProcessExpiredFilesInDir(fm, [home stringByAppendingPathComponent:rel], cutoff, NO, NULL);
+        }
+        if (!DKCoolerCleanShouldAbort()) {
+            logsFreed += DKCoolerProcessALogReadyArchives(fm, [home stringByAppendingPathComponent:@"Library/alog"], cutoff, NO, NULL);
+        }
     }
 
-    // 2. 按 mtime LRU 限容目录
-    NSDictionary<NSString *, NSNumber *> *lruCaps = @{
-        @"Library/Caches/TTPlayerCache": @(50ULL * kDKCoolerMB),
-        @"Library/Caches/com.bdimage.diskcache": @(20ULL * kDKCoolerMB),
-        @"Library/Caches/cronet": @(10ULL * kDKCoolerMB),
-        @"Library/Application Support/TTNetDownloaderTopDir": @(10ULL * kDKCoolerMB),
-    };
-    unsigned long long lruFreed = 0;
-    for (NSString *rel in lruCaps) {
-        if (DKCoolerCleanShouldAbort()) break;
-        unsigned long long cap = lruCaps[rel].unsignedLongLongValue;
-        lruFreed += DKCoolerTrimDirectoryLRU(fm, [home stringByAppendingPathComponent:rel], cap);
+    if (wantMedia && !DKCoolerCleanShouldAbort()) {
+        NSDictionary<NSString *, NSNumber *> *caps = DKCoolerMediaLRUCaps();
+        for (NSString *rel in caps) {
+            if (DKCoolerCleanShouldAbort()) break;
+            mediaFreed += DKCoolerProcessDirectoryLRU(fm, [home stringByAppendingPathComponent:rel], caps[rel].unsignedLongLongValue, NO, NULL);
+        }
     }
 
-    // 3. MMKV 精准治理（仅超过 5 MB 时清理 annie_redirect / BDXPrefetchStorageDomain）
-    NSString *mmkvDir = [home stringByAppendingPathComponent:@"Documents/mmkv"];
-    unsigned long long mmkvFreed = 0;
-    if (!DKCoolerCleanShouldAbort()) {
-        mmkvFreed += DKCoolerTrimMMKVFileIfOversized(fm, mmkvDir, @"annie_redirect", 5ULL * kDKCoolerMB);
-        mmkvFreed += DKCoolerTrimMMKVFileIfOversized(fm, mmkvDir, @"BDXPrefetchStorageDomain", 5ULL * kDKCoolerMB);
-        mmkvFreed += DKCoolerPruneBDXBridgeStorage(fm, home);
+    if (wantDeep && !DKCoolerCleanShouldAbort()) {
+        for (NSString *rel in DKCoolerDeepAssetRelPaths()) {
+            if (DKCoolerCleanShouldAbort()) break;
+            deepFreed += DKCoolerProcessDeepDir(fm, [home stringByAppendingPathComponent:rel], NO, NULL);
+        }
     }
 
-    // P1-2：冻结 M6 对 gurd_cache 频道目录的自动删除，避免绕过 M4 开关误伤团购/前台 Lynx 模板。
-
-    unsigned long long totalFreed = directFreed + lruFreed + mmkvFreed;
+    unsigned long long totalFreed = logsFreed + mediaFreed + deepFreed;
     BOOL aborted = DKCoolerCleanShouldAbort();
     NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
     fmt.dateFormat = @"MM-dd HH:mm";
     NSString *timeStr = [fmt stringFromDate:[NSDate date]];
-    NSString *summary = [NSString stringWithFormat:@"%@ 释放 %.2f MB（直清 %.2f / LRU %.2f / MMKV %.2f）%@",
+    NSString *modeTag = manual ? @"手动" : @"定期";
+    NSString *summary = [NSString stringWithFormat:@"%@ [%@] 释放 %.2f MB（日志 %.2f / 影音 %.2f / 深度 %.2f）%@",
                          timeStr,
+                         modeTag,
                          (double)totalFreed / (double)kDKCoolerMB,
-                         (double)directFreed / (double)kDKCoolerMB,
-                         (double)lruFreed / (double)kDKCoolerMB,
-                         (double)mmkvFreed / (double)kDKCoolerMB,
-                         aborted ? @" [已切回前台提前中止]" : @""];
+                         (double)logsFreed  / (double)kDKCoolerMB,
+                         (double)mediaFreed / (double)kDKCoolerMB,
+                         (double)deepFreed  / (double)kDKCoolerMB,
+                         aborted ? @" [切回前台已中止]" : @""];
 
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if (!aborted) {
         [ud setDouble:[[NSDate date] timeIntervalSince1970] forKey:kDKCoolerLastCleanTimestampKey];
     }
     [ud setObject:summary forKey:kDKCoolerLastCleanSummaryKey];
+    DKAppendCleanHistoryRecord(summary);
 
     DKCoolerRecordNote(@"M6-StorageCleaner", summary);
     DKLogHookEvent(@"Cooler", @"StorageCleaner", summary);
@@ -323,8 +422,7 @@ static unsigned long long DKCoolerPerformCleanSync(NSString **summaryOut) {
     return totalFreed;
 }
 
-void DKCoolerRunStorageCleanNow(void (^completion)(unsigned long long freedBytes, NSString *summary)) {
-    // 单飞保护：已有保洁任务运行中则直接跳过
+void DKCoolerRunStorageClean(BOOL manual, void (^completion)(unsigned long long freedBytes, NSString *summary)) {
     bool expected = false;
     if (!atomic_compare_exchange_strong(&gDKCleanInFlight, &expected, true)) {
         if (completion) {
@@ -339,7 +437,6 @@ void DKCoolerRunStorageCleanNow(void (^completion)(unsigned long long freedBytes
     UIApplication *app = [UIApplication sharedApplication];
     __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
     bgTask = [app beginBackgroundTaskWithName:@"DKCoolerStorageClean" expirationHandler:^{
-        // 后台任务即将到期：立即协作取消磁盘循环，避免触发系统 watchdog
         atomic_store_explicit(&gDKCleanCancelled, true, memory_order_relaxed);
         if (bgTask != UIBackgroundTaskInvalid) {
             [app endBackgroundTask:bgTask];
@@ -349,7 +446,7 @@ void DKCoolerRunStorageCleanNow(void (^completion)(unsigned long long freedBytes
 
     dispatch_async(DKCoolerCleanQueue(), ^{
         NSString *summary = nil;
-        unsigned long long freed = DKCoolerPerformCleanSync(&summary);
+        unsigned long long freed = DKCoolerPerformCleanSync(manual, &summary);
         atomic_store_explicit(&gDKCleanInFlight, false, memory_order_release);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) completion(freed, summary ?: @"清理完成");
@@ -361,20 +458,35 @@ void DKCoolerRunStorageCleanNow(void (^completion)(unsigned long long freedBytes
     });
 }
 
+void DKCoolerRunStorageCleanNow(void (^completion)(unsigned long long freedBytes, NSString *summary)) {
+    DKCoolerRunStorageClean(YES, completion);
+}
+
 NSString *DKCoolerLastCleanSummary(void) {
     NSString *s = [[NSUserDefaults standardUserDefaults] stringForKey:kDKCoolerLastCleanSummaryKey];
     return s.length ? s : @"尚未执行";
 }
 
+NSString *DKCoolerCleanHistoryText(void) {
+    NSArray *list = [[NSUserDefaults standardUserDefaults] arrayForKey:kDKCoolerCleanHistoryKey];
+    if (![list isKindOfClass:NSArray.class] || list.count == 0) {
+        return @"暂无历史清理记录。";
+    }
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < list.count; i++) {
+        [out appendFormat:@"%lu. %@\n", (unsigned long)(i + 1), list[i]];
+    }
+    return [out copy];
+}
+
 __attribute__((constructor))
 static void DKCoolerStorageCleanerInit(void) {
-    DKCoolerRecordNote(@"M6-StorageCleaner", @"已注册退后台安全保洁（24h 冷却，切回前台自动中止，永久保护草稿/登录态/IM/风控）");
+    DKCoolerRecordNote(@"M6-StorageCleaner", @"分级缓存管理已就绪（仅清已选分类，永久保护草稿/登录/IM/Gecko/MMKV/订单/近期诊断）");
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserverForName:UIApplicationWillEnterForegroundNotification
                     object:nil
                      queue:nil
                 usingBlock:^(__unused NSNotification *note) {
-                    // 切回前台立刻中止后台保洁，杜绝磁盘 I/O 拖慢热启动
                     atomic_store_explicit(&gDKCleanCancelled, true, memory_order_relaxed);
                 }];
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
@@ -382,9 +494,14 @@ static void DKCoolerStorageCleanerInit(void) {
                      queue:nil
                 usingBlock:^(__unused NSNotification *note) {
                     if (!DKPrefBool(DKKeyCoolerAutoCleanStorage)) return;
+                    if (!DKPrefBool(DKKeyCoolerCleanLogsTemp) &&
+                        !DKPrefBool(DKKeyCoolerCleanMediaCap) &&
+                        !DKPrefBool(DKKeyCoolerCleanDeepAssets)) {
+                        return;
+                    }
                     NSTimeInterval last = [[NSUserDefaults standardUserDefaults] doubleForKey:kDKCoolerLastCleanTimestampKey];
                     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
                     if (last > 0 && (now - last) < kDKCoolerCleanCooldown) return;
-                    DKCoolerRunStorageCleanNow(nil);
+                    DKCoolerRunStorageClean(NO, nil);
                 }];
 }

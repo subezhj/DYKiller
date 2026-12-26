@@ -614,9 +614,14 @@ static NSString *const DKKeyCoolerFilterGeckoChannels  = @"DYKillerCoolerFilterG
 static NSString *const DKKeyCoolerFilterGrouponPreload = @"DYKillerCoolerFilterGrouponPreload";
 // M5：EffectSDK 特效与算法模型下载拦截
 static NSString *const DKKeyCoolerBlockEffectSDK       = @"DYKillerCoolerBlockEffectSDK";
-// M6：退后台安全保洁（24h 冷却，永久保护草稿/登录态/IM）与手动保洁/诊断入口
+// M6：分级沙盒缓存管理（分类开关 + 扫描预览 + 手动/定期清理 + 清理记录；停止触碰 TTNet/MMKV/BDX/Gecko）
+static NSString *const DKKeyCoolerCleanLogsTemp        = @"DYKillerCoolerCleanLogsTemp";
+static NSString *const DKKeyCoolerCleanMediaCap        = @"DYKillerCoolerCleanMediaCap";
+static NSString *const DKKeyCoolerCleanDeepAssets      = @"DYKillerCoolerCleanDeepAssets";
 static NSString *const DKKeyCoolerAutoCleanStorage     = @"DYKillerCoolerAutoCleanStorage";
+static NSString *const DKKeyCoolerScanCache            = @"DYKillerCoolerScanCache";
 static NSString *const DKKeyCoolerCleanNow             = @"DYKillerCoolerCleanNow";
+static NSString *const DKKeyCoolerCleanHistory         = @"DYKillerCoolerCleanHistory";
 static NSString *const DKKeyCoolerRuntimeStatus        = @"DYKillerCoolerRuntimeStatus";
 // M7：轻量级进程内性能采样（默认关闭、不持久化、退出进程自动关闭）与导出动作
 static NSString *const DKKeyCoolerPerfProfiler         = @"DYKillerCoolerPerfProfiler";
