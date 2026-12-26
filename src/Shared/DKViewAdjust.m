@@ -136,14 +136,14 @@ void DKAdjustStackRows(UIStackView *stack, DKStackEdge edge,
     // 最底可见行：它内容下方的留白缩掉多少，就整体上提多少，内容底边保持原位。
     CGFloat shift = 0;
     for (UIView *row in rows.reverseObjectEnumerator) {
-        if (row.hidden) continue;
+        if (row.hidden || CGRectGetHeight(row.bounds) < 0.5) continue;
         CGFloat padding = CGRectGetMaxY(row.bounds) - contentBottomForRow(row);
         shift = -padding * (1.0 - scaleForRow(row));
         break;
     }
 
     for (UIView *row in rows.reverseObjectEnumerator) {
-        if (row.hidden) {
+        if (row.hidden || CGRectGetHeight(row.bounds) < 0.5) {
             DKAdjustTransform(row, CGAffineTransformIdentity);
             continue;
         }

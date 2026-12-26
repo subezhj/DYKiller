@@ -3,30 +3,36 @@
 #import "DKInteractionIconRules.h"
 #import "DKKeys.h"
 
-static BOOL DKIconNameInFamily(NSString *name, NSString *family) {
-    return [name isEqualToString:family] || [name hasPrefix:[family stringByAppendingString:@"_"]];
+typedef struct {
+    __unsafe_unretained NSString *exact;
+    __unsafe_unretained NSString *prefix;
+    DKInteractionIconSlot slot;
+} DKIconRule;
+
+static BOOL DKIconRuleMatches(NSString *name, const DKIconRule *rule) {
+    return [name isEqualToString:rule->exact] || [name hasPrefix:rule->prefix];
 }
 
 DKInteractionIconSlot DKInteractionIconSlotForName(NSString *name) {
-    if (![name isKindOfClass:NSString.class]) return DKInteractionIconUnknown;
-    NSArray *families = @[ @"icon_home_like_before", @"icon_home_like_after", @"icon_home_comment",
-        @"icon_home_unfavorite_v2", @"icon_home_favorite_v2", @"iconHomeShareRight" ];
-    for (NSInteger slot = 0; slot < (NSInteger)families.count; slot++) {
-        if (DKIconNameInFamily(name, families[slot])) return (DKInteractionIconSlot)slot;
+    if (![name isKindOfClass:NSString.class] || name.length == 0) return DKInteractionIconUnknown;
+    static const DKIconRule kRules[] = {
+        { @"icon_home_like_before",      @"icon_home_like_before_",      DKInteractionIconLikeBefore },
+        { @"icon_home_like_after",       @"icon_home_like_after_",       DKInteractionIconLikeAfter },
+        { @"icon_home_comment",          @"icon_home_comment_",          DKInteractionIconComment },
+        { @"icon_home_unfavorite_v2",    @"icon_home_unfavorite_v2_",    DKInteractionIconFavoriteBefore },
+        { @"icon_home_favorite_v2",      @"icon_home_favorite_v2_",      DKInteractionIconFavoriteAfter },
+        { @"iconHomeShareRight",         @"iconHomeShareRight_",         DKInteractionIconShare },
+        // 图文卡片的 mask 图标族分别映射到点赞、收藏和分享槽位。
+        { @"img_like_mask",              @"img_like_mask_",              DKInteractionIconLikeBefore },
+        { @"img_collect_mask",           @"img_collect_mask_",           DKInteractionIconFavoriteBefore },
+        { @"img_share_mask",             @"img_share_mask_",             DKInteractionIconShare },
+        { @"icon_home_favorite_active",  @"icon_home_favorite_active_",  DKInteractionIconFavoriteAfter },
+        { @"icon_home_share_v2",         @"icon_home_share_v2_",         DKInteractionIconShare },
+    };
+    const size_t count = sizeof(kRules) / sizeof(kRules[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (DKIconRuleMatches(name, &kRules[i])) return kRules[i].slot;
     }
-    // 图文卡片的 mask 图标族分别映射到点赞、收藏和分享槽位。
-    static NSDictionary<NSString *, NSNumber *> *masks;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        masks = @{ @"img_like_mask": @(DKInteractionIconLikeBefore),
-                   @"img_collect_mask": @(DKInteractionIconFavoriteBefore),
-                   @"img_share_mask": @(DKInteractionIconShare) };
-    });
-    for (NSString *family in masks) {
-        if (DKIconNameInFamily(name, family)) return (DKInteractionIconSlot)masks[family].integerValue;
-    }
-    if (DKIconNameInFamily(name, @"icon_home_favorite_active")) return DKInteractionIconFavoriteAfter;
-    if (DKIconNameInFamily(name, @"icon_home_share_v2")) return DKInteractionIconShare;
     return DKInteractionIconUnknown;
 }
 

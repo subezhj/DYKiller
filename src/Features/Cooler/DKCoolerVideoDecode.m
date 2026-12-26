@@ -11,6 +11,49 @@
 #import "DKHookLogger.h"
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
+#include <stdatomic.h>
+
+#pragma mark - 纪元缓存的 M3 开关与诊断计数
+
+static atomic_uint_fast64_t gDKM3BitrateFilteredCount = 0;
+static atomic_uint_fast64_t gDKM3SingleStreamFallbackCount = 0;
+static atomic_uint_fast64_t gDKM3PreloadTrimmedCount = 0;
+static atomic_uint_fast64_t gDKM3PreloadSkippedCount = 0;
+
+static BOOL DKCoolerPreferHardwareDecodeCached(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sVal = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sVal = DKPrefBool(DKKeyCoolerPreferHardwareDecode);
+        sEpoch = epoch;
+    }
+    return sVal;
+}
+
+static BOOL DKCoolerLimitPreloadCached(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sVal = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sVal = DKPrefBool(DKKeyCoolerLimitPreload);
+        sEpoch = epoch;
+    }
+    return sVal;
+}
+
+static NSUInteger DKCoolerMaxPreloadDepthCached(void) {
+    // DKKeyCoolerPreloadDepth: 0 = 仅 1 条（最省电降温）/ 1 = 最多 2 条（均衡）/ 2 = 0 条（暂停后台预载）
+    static uint32_t sEpoch = UINT32_MAX;
+    static NSUInteger sDepth = 1;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        NSInteger mode = DKPrefInteger(DKKeyCoolerPreloadDepth);
+        sDepth = (mode == 1) ? 2 : (mode == 2 ? 0 : 1);
+        sEpoch = epoch;
+    }
+    return sDepth;
+}
 
 #pragma mark - 安全 KVC 与 ByteVC2 识别（与 MediaSave 口径一致）
 
@@ -72,11 +115,14 @@ static void DKInstallVideoModelHooks(void) {
     __block IMP origBitrateIMP = NULL;
     DKCoolerReplaceInstanceMethod(mod, @"AWEVideoModel", bitrateSel, ^id(id self) {
         id result = origBitrateIMP ? ((id (*)(id, SEL))origBitrateIMP)(self, bitrateSel) : nil;
-        if (!DKPrefBool(DKKeyCoolerPreferHardwareDecode) || ![result isKindOfClass:NSArray.class]) {
+        if (!DKCoolerPreferHardwareDecodeCached() || ![result isKindOfClass:NSArray.class]) {
             return result;
         }
         NSArray *models = (NSArray *)result;
         if (models.count <= 1) {
+            if (models.count == 1 && DKCoolerBitrateModelIsByteVC2(models.firstObject)) {
+                atomic_fetch_add_explicit(&gDKM3SingleStreamFallbackCount, 1, memory_order_relaxed);
+            }
             // 仅有一条档位时直接放行，确保兜底不黑屏。
             return models;
         }
@@ -91,7 +137,11 @@ static void DKInstallVideoModelHooks(void) {
         }
         // 兜底保护：过滤后为空则原样放行。
         if (droppedByteVC2 && filtered.count > 0) {
+            atomic_fetch_add_explicit(&gDKM3BitrateFilteredCount, 1, memory_order_relaxed);
             return [filtered copy];
+        }
+        if (droppedByteVC2 && filtered.count == 0) {
+            atomic_fetch_add_explicit(&gDKM3SingleStreamFallbackCount, 1, memory_order_relaxed);
         }
         return models;
     }, &origBitrateIMP);
@@ -101,7 +151,7 @@ static void DKInstallVideoModelHooks(void) {
     __block IMP origPlayURLIMP = NULL;
     DKCoolerReplaceInstanceMethod(mod, @"AWEVideoModel", playURLSel, ^id(id self) {
         id playURL = origPlayURLIMP ? ((id (*)(id, SEL))origPlayURLIMP)(self, playURLSel) : nil;
-        if (!DKPrefBool(DKKeyCoolerPreferHardwareDecode) || !playURL) {
+        if (!DKCoolerPreferHardwareDecodeCached() || !playURL) {
             return playURL;
         }
         if (!DKCoolerURLModelIsByteVC2(playURL)) {
@@ -110,6 +160,7 @@ static void DKInstallVideoModelHooks(void) {
         // 1) 优先回退到 h264URL（硬件解码最稳、发热量最低）
         id h264URL = DKCoolerSafeKVC(self, @"h264URL");
         if (DKCoolerURLModelHasValidURLs(h264URL) && !DKCoolerURLModelIsByteVC2(h264URL)) {
+            atomic_fetch_add_explicit(&gDKM3BitrateFilteredCount, 1, memory_order_relaxed);
             return h264URL;
         }
         // 2) 其次回退到 bitrateModels 中的首个非 ByteVC2（HEVC/H.264）档位
@@ -119,44 +170,51 @@ static void DKInstallVideoModelHooks(void) {
                 if (DKCoolerBitrateModelIsByteVC2(item)) continue;
                 id addr = DKCoolerSafeKVC(item, @"playAddr");
                 if (DKCoolerURLModelHasValidURLs(addr)) {
+                    atomic_fetch_add_explicit(&gDKM3BitrateFilteredCount, 1, memory_order_relaxed);
                     return addr;
                 }
             }
         }
         // 3) 全部均为 ByteVC2：无备用流，自动放行原流绝不黑屏
+        atomic_fetch_add_explicit(&gDKM3SingleStreamFallbackCount, 1, memory_order_relaxed);
         return playURL;
     }, &origPlayURLIMP);
 }
 
-#pragma mark - 2. 播放引擎层：强制优先硬件解码、关闭 ByteVC2 软解标志
+#pragma mark - 2. 播放引擎层：仅声明优先硬解，不强关 ByteVC2 引擎兜底
+
+static BOOL DKCoolerMethodArgIsBoolLike(id obj, SEL sel) {
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m || method_getNumberOfArguments(m) != 3) return NO;
+    char retType[16] = {0};
+    char argType[16] = {0};
+    method_getReturnType(m, retType, sizeof(retType));
+    method_getArgumentType(m, 2, argType, sizeof(argType));
+    if (retType[0] != 'v') return NO;
+    char t = argType[0];
+    return t == 'B' || t == 'c' || t == 'C' || t == 'i' || t == 'I' || t == 'q' || t == 'Q';
+}
 
 static void DKApplyEngineHardwareDecodePreference(id engine) {
-    if (!engine || !DKPrefBool(DKKeyCoolerPreferHardwareDecode)) return;
+    if (!engine || !DKCoolerPreferHardwareDecodeCached()) return;
 
-    // 优先开启硬解（按运行时实际存在的 selector 安全调用）
-    NSArray<NSString *> *hwEnableSels = @[
-        @"setHardwareDecode:",
-        @"setHardwareDecodeEnable:",
-        @"setOpenHardwareDecode:",
-        @"setVideoHardwareDecode:",
-    ];
+    // 仅开启硬解偏好（严格校验返回 void 且参数为布尔/整型）。
+    // 不在引擎层无条件关闭 ByteVC2 能力：多流视频已由模型层剥离 ByteVC2，
+    // 仅有 ByteVC2 单流时必须保留引擎软解兜底以防黑屏或首帧卡死。
+    static NSArray<NSString *> *hwEnableSels;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        hwEnableSels = @[
+            @"setHardwareDecode:",
+            @"setHardwareDecodeEnable:",
+            @"setOpenHardwareDecode:",
+            @"setVideoHardwareDecode:",
+        ];
+    });
     for (NSString *selName in hwEnableSels) {
         SEL sel = NSSelectorFromString(selName);
-        if ([engine respondsToSelector:sel]) {
+        if ([engine respondsToSelector:sel] && DKCoolerMethodArgIsBoolLike(engine, sel)) {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, sel, YES);
-        }
-    }
-
-    // 关闭 ByteVC2 软解能力开关（仅在对应 setter 存在时调用）
-    NSArray<NSString *> *bytevc2DisableSels = @[
-        @"setBytevc2Enable:",
-        @"setEnableBytevc2:",
-        @"setSupportBytevc2:",
-    ];
-    for (NSString *selName in bytevc2DisableSels) {
-        SEL sel = NSSelectorFromString(selName);
-        if ([engine respondsToSelector:sel]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, sel, NO);
         }
     }
 }
@@ -185,20 +243,17 @@ static void DKInstallVideoEngineHooks(void) {
 
 #pragma mark - 3. 预加载队列深度限流
 
-static NSUInteger DKCoolerMaxPreloadDepth(void) {
-    // DKKeyCoolerPreloadDepth: 0 = 仅 1 条（最省电降温）/ 1 = 最多 2 条（均衡）/ 2 = 0 条（暂停后台预载）
-    NSInteger mode = DKPrefInteger(DKKeyCoolerPreloadDepth);
-    if (mode == 1) return 2;
-    if (mode == 2) return 0;
-    return 1;
-}
-
-static NSArray *DKCoolerTrimPreloadArray(id input) {
+static NSArray *DKCoolerTrimPreloadArray(id input, BOOL *didTrimOut) {
+    if (didTrimOut) *didTrimOut = NO;
     if (![input isKindOfClass:NSArray.class]) return input;
     NSArray *arr = (NSArray *)input;
-    NSUInteger maxDepth = DKCoolerMaxPreloadDepth();
-    if (maxDepth == 0) return @[];
+    NSUInteger maxDepth = DKCoolerMaxPreloadDepthCached();
+    if (maxDepth == 0) {
+        if (arr.count > 0 && didTrimOut) *didTrimOut = YES;
+        return @[];
+    }
     if (arr.count <= maxDepth) return arr;
+    if (didTrimOut) *didTrimOut = YES;
     return [arr subarrayWithRange:NSMakeRange(0, maxDepth)];
 }
 
@@ -224,9 +279,14 @@ static void DKCoolerHookArrayPreload1Arg(NSString *mod, NSString *clsName, NSStr
     __block IMP origIMP = NULL;
     id block = ^(id self, id items) {
         id target = items;
-        if (DKPrefBool(DKKeyCoolerLimitPreload) && [items isKindOfClass:NSArray.class]) {
-            NSArray *trimmed = DKCoolerTrimPreloadArray(items);
-            if (trimmed.count == 0) return;
+        if (DKCoolerLimitPreloadCached() && [items isKindOfClass:NSArray.class]) {
+            BOOL trimmedFlag = NO;
+            NSArray *trimmed = DKCoolerTrimPreloadArray(items, &trimmedFlag);
+            if (trimmed.count == 0) {
+                if (trimmedFlag) atomic_fetch_add_explicit(&gDKM3PreloadSkippedCount, 1, memory_order_relaxed);
+                return;
+            }
+            if (trimmedFlag) atomic_fetch_add_explicit(&gDKM3PreloadTrimmedCount, 1, memory_order_relaxed);
             target = trimmed;
         }
         if (origIMP) ((void (*)(id, SEL, id))origIMP)(self, sel, target);
@@ -249,13 +309,18 @@ static void DKCoolerHookArrayPreload2Args(NSString *mod, NSString *clsName, NSSt
     method_getReturnType(m, retType, sizeof(retType));
     if (retType[0] != 'v') return;
 
-    // 第二个参数可能是整数（index/priority）或对象，统一按 intptr_t 透传以兼容 arm64 通用寄存器 x3。
+    // 仅允许无下标语义的二参入口（priority/group），严禁盲截带 fromIndex 的数组参数。
     __block IMP origIMP = NULL;
     id block = ^(id self, id items, intptr_t secondArg) {
         id target = items;
-        if (DKPrefBool(DKKeyCoolerLimitPreload) && [items isKindOfClass:NSArray.class]) {
-            NSArray *trimmed = DKCoolerTrimPreloadArray(items);
-            if (trimmed.count == 0) return;
+        if (DKCoolerLimitPreloadCached() && [items isKindOfClass:NSArray.class]) {
+            BOOL trimmedFlag = NO;
+            NSArray *trimmed = DKCoolerTrimPreloadArray(items, &trimmedFlag);
+            if (trimmed.count == 0) {
+                if (trimmedFlag) atomic_fetch_add_explicit(&gDKM3PreloadSkippedCount, 1, memory_order_relaxed);
+                return;
+            }
+            if (trimmedFlag) atomic_fetch_add_explicit(&gDKM3PreloadTrimmedCount, 1, memory_order_relaxed);
             target = trimmed;
         }
         if (origIMP) ((void (*)(id, SEL, id, intptr_t))origIMP)(self, sel, target, secondArg);
@@ -288,9 +353,9 @@ static void DKInstallPreloadHooks(void) {
         @"preloadWithModels:",
         @"startPreloadWithModels:",
     ];
+    // 已移除 preloadAwemeModels:fromIndex:：在未证实 fromIndex 为全局游标前绝不截断其数组参数，避免错预取或越界。
     NSArray<NSString *> *twoArgSels = @[
         @"preloadVideos:withPriority:",
-        @"preloadAwemeModels:fromIndex:",
         @"preloadVideos:forGroup:",
         @"preloadVideoModels:withPriority:",
     ];
@@ -311,15 +376,20 @@ static void DKInstallPreloadHooks(void) {
             @"addTaskWithURL:key:preloadSize:",
             @"preloadModel:size:",
         ], NO, ^BOOL {
-            return DKPrefBool(DKKeyCoolerLimitPreload) && DKCoolerMaxPreloadDepth() == 0;
+            BOOL skip = DKCoolerLimitPreloadCached() && DKCoolerMaxPreloadDepthCached() == 0;
+            if (skip) atomic_fetch_add_explicit(&gDKM3PreloadSkippedCount, 1, memory_order_relaxed);
+            return skip;
         });
         DKCoolerHookVoidNoOp(mod, cls, @[
             @"preloadVideoID:andVideoURL:preloadSize:group:",
             @"addTaskWithURL:key:preloadSize:",
         ], YES, ^BOOL {
-            return DKPrefBool(DKKeyCoolerLimitPreload) && DKCoolerMaxPreloadDepth() == 0;
+            BOOL skip = DKCoolerLimitPreloadCached() && DKCoolerMaxPreloadDepthCached() == 0;
+            if (skip) atomic_fetch_add_explicit(&gDKM3PreloadSkippedCount, 1, memory_order_relaxed);
+            return skip;
         });
     }
+    DKCoolerRecordNote(@"M3-Safety", @"已放行 preloadAwemeModels:fromIndex: 并保留单流 ByteVC2 引擎兜底");
 }
 
 __attribute__((constructor))

@@ -7,6 +7,18 @@
 #import <objc/runtime.h>
 
 static char kDKMusicButtonTextHiddenKey;
+static BOOL gDKMusicButtonTextManaged = NO;
+
+static BOOL DKHideMusicButtonTextCached(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sEnabled = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sEnabled = DKPrefBool(DKKeyHideMusicButtonText);
+        sEpoch = epoch;
+    }
+    return sEnabled;
+}
 
 %hook AWEPlayInteractionViewController
 
@@ -29,13 +41,15 @@ static BOOL DKIsMusicButtonText(NSString *text) {
 
 static void DKSyncMusicButtonText(UILabel *label) {
     if (!label) return;
-    BOOL enabled = DKPrefBool(DKKeyHideMusicButtonText);
+    BOOL enabled = DKHideMusicButtonTextCached();
+    if (!enabled && !gDKMusicButtonTextManaged) return;
     NSNumber *original = objc_getAssociatedObject(label, &kDKMusicButtonTextHiddenKey);
     if (enabled && DKIsMusicButtonText(label.text)) {
         if (!original) {
             objc_setAssociatedObject(label, &kDKMusicButtonTextHiddenKey, @(label.hidden),
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        gDKMusicButtonTextManaged = YES;
         label.hidden = YES;
     } else if (original) {
         label.hidden = original.boolValue;
@@ -45,6 +59,7 @@ static void DKSyncMusicButtonText(UILabel *label) {
 }
 
 static void DKSyncMusicButtonTextTree(UIView *root) {
+    if (!DKHideMusicButtonTextCached() && !gDKMusicButtonTextManaged) return;
     if ([root isKindOfClass:UILabel.class]) DKSyncMusicButtonText((UILabel *)root);
     for (UIView *subview in root.subviews) DKSyncMusicButtonTextTree(subview);
 }

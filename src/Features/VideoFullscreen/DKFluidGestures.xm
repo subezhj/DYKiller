@@ -18,7 +18,25 @@ static char kDKFluidGesturesInstalledKey;
 static char kDKCleanScreenActiveKey;
 
 static BOOL DKFluidGesturesEnabled(void) {
-    return DKPrefBool(DKKeyFluidGesturesEnabled);
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sEnabled = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sEnabled = DKPrefBool(DKKeyFluidGesturesEnabled);
+        sEpoch = epoch;
+    }
+    return sEnabled;
+}
+
+static BOOL DKKeepProgressInCleanModeCached(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sEnabled = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sEnabled = DKPrefBool(DKKeyKeepProgressInCleanMode);
+        sEpoch = epoch;
+    }
+    return sEnabled;
 }
 
 static void DKShowToastHUD(UIView *parentView, NSString *message) {
@@ -166,7 +184,7 @@ static BOOL DKIsProgressRelatedView(UIView *sub) {
 %hook AWEFeedProgressSlider
 
 - (void)setAlpha:(CGFloat)alpha {
-    if (DKPrefBool(DKKeyKeepProgressInCleanMode) && alpha < 0.1) {
+    if (DKKeepProgressInCleanModeCached() && alpha < 0.1) {
         %orig(1.0);
         return;
     }
@@ -174,7 +192,7 @@ static BOOL DKIsProgressRelatedView(UIView *sub) {
 }
 
 - (void)setHidden:(BOOL)hidden {
-    if (DKPrefBool(DKKeyKeepProgressInCleanMode) && hidden) {
+    if (DKKeepProgressInCleanModeCached() && hidden) {
         %orig(NO);
         return;
     }
@@ -186,7 +204,7 @@ static BOOL DKIsProgressRelatedView(UIView *sub) {
 %hook AWEDPlayerProgressContainerView
 
 - (void)setAlpha:(CGFloat)alpha {
-    if (DKPrefBool(DKKeyKeepProgressInCleanMode) && alpha < 0.1) {
+    if (DKKeepProgressInCleanModeCached() && alpha < 0.1) {
         %orig(1.0);
         return;
     }
@@ -194,7 +212,7 @@ static BOOL DKIsProgressRelatedView(UIView *sub) {
 }
 
 - (void)setHidden:(BOOL)hidden {
-    if (DKPrefBool(DKKeyKeepProgressInCleanMode) && hidden) {
+    if (DKKeepProgressInCleanModeCached() && hidden) {
         %orig(NO);
         return;
     }

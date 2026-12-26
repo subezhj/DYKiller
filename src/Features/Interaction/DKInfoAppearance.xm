@@ -52,7 +52,10 @@ static DKInfoRowKind DKInfoKindOfRow(UIView *row) {
 }
 
 static BOOL DKInfoIsLeftStack(AWEElementStackView *stack) {
-    if (!stack || !DKPlayInteractionControllerForView(stack)) return NO;
+    if (!stack) return NO;
+    NSString *a11y = stack.accessibilityLabel;
+    if ([a11y isEqualToString:@"right"] || [a11y isEqualToString:@"bottom"]) return NO;
+    if (!DKPlayInteractionControllerForView(stack)) return NO;
     for (UIView *row in stack.arrangedSubviews) {
         if (DKInfoKindOfRow(row) != DKInfoRowOther) return YES;
     }
@@ -108,31 +111,59 @@ static DKInfoRowKind DKInfoKindOfRowInStack(UIStackView *stack, UIView *row) {
     return [stack isKindOfClass:%c(AWEElementStackView)] ? DKInfoKindOfRow(row) : DKInfoKindOfLiveRow(row);
 }
 
-#pragma mark - 取值
+#pragma mark - 取值（纪元缓存）
 
-static CGFloat DKInfoAlpha(UIView *row, DKInfoRowKind kind) {
+typedef struct {
+    CGFloat nicknameAlpha;
+    CGFloat descriptionAlpha;
+    CGFloat nicknameScale;
+    CGFloat descriptionScale;
+    CGFloat infoOffset;
+} DKInfoPrefs;
+
+static DKInfoPrefs DKInfoCurrentPrefs(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static DKInfoPrefs sPrefs;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sPrefs.nicknameAlpha = DKPrefFraction(DKKeyNicknameAlpha, 100);
+        sPrefs.descriptionAlpha = DKPrefFraction(DKKeyDescriptionAlpha, 100);
+        sPrefs.nicknameScale = DKAdjustValue(DKKeyNicknameScale) / 100.0;
+        sPrefs.descriptionScale = DKAdjustValue(DKKeyDescriptionScale) / 100.0;
+        sPrefs.infoOffset = DKAdjustValue(DKKeyInfoOffset);
+        sEpoch = epoch;
+    }
+    return sPrefs;
+}
+
+static CGFloat DKInfoAlphaWithPrefs(UIView *row, DKInfoRowKind kind, const DKInfoPrefs *p) {
     switch (kind) {
-        case DKInfoRowNickname: return DKPrefFraction(DKKeyNicknameAlpha, 100);
-        case DKInfoRowDescription: return DKPrefFraction(DKKeyDescriptionAlpha, 100);
+        case DKInfoRowNickname: return p->nicknameAlpha;
+        case DKInfoRowDescription: return p->descriptionAlpha;
         case DKInfoRowPublishInfo:
             return DKPublishInfoOwnsTimestampElement(DKInfoRowElement(row))
-                ? 1.0 : DKPrefFraction(DKKeyDescriptionAlpha, 100);
+                ? 1.0 : p->descriptionAlpha;
         default: return 1.0;
     }
 }
 
-static CGFloat DKInfoScale(DKInfoRowKind kind) {
+static CGFloat DKInfoAlpha(UIView *row, DKInfoRowKind kind) {
+    DKInfoPrefs p = DKInfoCurrentPrefs();
+    return DKInfoAlphaWithPrefs(row, kind, &p);
+}
+
+static CGFloat DKInfoScaleWithPrefs(DKInfoRowKind kind, const DKInfoPrefs *p) {
     switch (kind) {
-        case DKInfoRowNickname: return DKAdjustValue(DKKeyNicknameScale) / 100.0;
+        case DKInfoRowNickname: return p->nicknameScale;
         case DKInfoRowDescription:
-        case DKInfoRowPublishInfo: return DKAdjustValue(DKKeyDescriptionScale) / 100.0;
+        case DKInfoRowPublishInfo: return p->descriptionScale;
         default: return 1.0;
     }
 }
 
 // 视频时长显示在进度条上方时先让出它要的高度，设置的上移量（可为负）叠加在让位之上。
 static CGFloat DKInfoOffset(AWEElementStackView *stack) {
-    return DKAdjustValue(DKKeyInfoOffset) + DKProgressTimeLift(stack);
+    return DKInfoCurrentPrefs().infoOffset + DKProgressTimeLift(stack);
 }
 
 #pragma mark - 内容底边
@@ -167,20 +198,33 @@ static CGFloat DKInfoRowContentBottom(UIView *row) {
 
 #pragma mark - 应用
 
-// 逐行挂透明 mask，贴左缘锚内容底边缩放，整栈 transform 上移。
+// 逐行挂透明 mask，贴左缘锚内容底边缩放，整栈 transform 上移（单次分类供淡出与缩放复用）。
 static void DKInfoApplyRows(UIStackView *stack, CGFloat offset) {
     if (!gDKInfoStacks) gDKInfoStacks = [NSHashTable weakObjectsHashTable];
     [gDKInfoStacks addObject:stack];
 
+    DKInfoPrefs p = DKInfoCurrentPrefs();
+    NSArray<UIView *> *rows = stack.arrangedSubviews;
+    NSUInteger count = rows.count;
+    DKInfoRowKind stackKinds[32];
+    DKInfoRowKind *kinds = count <= 32 ? stackKinds : (DKInfoRowKind *)calloc(count, sizeof(DKInfoRowKind));
+
     // mask 向四周外扩栈的尺寸，覆盖缩放与上移后越出行 bounds 的内容。
     CGSize outset = stack.bounds.size;
-    for (UIView *row in stack.arrangedSubviews) {
-        DKAdjustFade(row, DKInfoAlpha(row, DKInfoKindOfRowInStack(stack, row)), outset);
+    for (NSUInteger i = 0; i < count; i++) {
+        UIView *row = rows[i];
+        DKInfoRowKind kind = DKInfoKindOfRowInStack(stack, row);
+        kinds[i] = kind;
+        DKAdjustFade(row, DKInfoAlphaWithPrefs(row, kind, &p), outset);
     }
     DKAdjustStackRows(stack, DKStackEdgeLeft,
-                      ^CGFloat(UIView *row) { return DKInfoScale(DKInfoKindOfRowInStack(stack, row)); },
+                      ^CGFloat(UIView *row) {
+                          NSUInteger idx = [rows indexOfObjectIdenticalTo:row];
+                          return idx < count ? DKInfoScaleWithPrefs(kinds[idx], &p) : 1.0;
+                      },
                       ^CGFloat(UIView *row) { return DKInfoRowContentBottom(row); });
     DKAdjustTransform(stack, CGAffineTransformMakeTranslation(0, -offset));
+    if (kinds != stackKinds) free(kinds);
 }
 
 // 按元素基类 / 协议分昵称、文案与发布信息组。
@@ -192,7 +236,7 @@ void DKInfoAppearanceApplyStack(AWEElementStackView *stack) {
 // 直播预览没有进度条，上移量只取设置值。
 void DKInfoAppearanceApplyLiveStack(UIStackView *stack) {
     if (!DKInfoIsLiveColumn(stack)) return;
-    DKInfoApplyRows(stack, DKAdjustValue(DKKeyInfoOffset));
+    DKInfoApplyRows(stack, DKInfoCurrentPrefs().infoOffset);
 }
 
 void DKInfoAppearanceRefresh(void) {

@@ -49,7 +49,14 @@ static NSUInteger gDKTimeSerial, gDKLocationSerial;
 static BOOL (*gDKNativeShouldActive)(id, SEL, id, id);
 
 static BOOL DKPublishInfoWanted(void) {
-    return DKPrefBool(DKKeyPublishTimeEnabled) || DKPrefBool(DKKeyPublishLocationEnabled);
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sWanted = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sWanted = DKPrefBool(DKKeyPublishTimeEnabled) || DKPrefBool(DKKeyPublishLocationEnabled);
+        sEpoch = epoch;
+    }
+    return sWanted;
 }
 
 static DKPublishInfoState *DKPublishState(AWEPlayInteractionTimestampElement *element) {
@@ -285,12 +292,14 @@ static BOOL DKPublishApply(AWEPlayInteractionTimestampElement *element, DKPublis
 }
 
 void DKPublishInfoApplyStack(UIView *stack) {
-    if (!DKPublishInfoWanted()) return;
+    if (!DKPublishInfoWanted() || gDKPublishElements.count == 0) return;
+    UIView *parent = stack.superview;
     for (AWEPlayInteractionTimestampElement *element in gDKPublishElements.allObjects) {
         DKPublishInfoState *state = DKPublishState(element);
+        if (!state.applied) continue;
         UILabel *label = element.timestampLabel;
         UIView *left = label.superview.superview;
-        if (state.applied && left && (left == stack || left.superview == stack.superview)) DKPublishFitWidth(label, state);
+        if (left && (left == stack || (parent && left.superview == parent))) DKPublishFitWidth(label, state);
     }
 }
 
