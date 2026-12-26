@@ -6,6 +6,41 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 
+typedef struct {
+    BOOL optimizeRender;
+    BOOL proMotion;
+    BOOL antiJetsam;
+    BOOL hasDYYYBgColor;
+    NSInteger customBackdrop;
+    BOOL poiStyleUnified;
+    CGFloat dyyyDescScale;
+    BOOL hasDYYYDescScale;
+    BOOL hasDYYYDescColor;
+} DKExpPrefs;
+
+static DKExpPrefs DKExpCurrentPrefs(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static DKExpPrefs sPrefs;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        sPrefs.optimizeRender = DKPrefBool(DKKeyOptimizeRenderPipeline);
+        sPrefs.proMotion = DKPrefBool(DKKeyProMotionFluidScrollEnabled);
+        sPrefs.antiJetsam = DKPrefBool(DKKeyBackgroundAntiJetsamEnabled);
+        sPrefs.hasDYYYBgColor = [defaults objectForKey:@"DYYYVideoBGColor"] != nil;
+        sPrefs.customBackdrop = [defaults integerForKey:DKKeyCustomBackdropColorStyle];
+        sPrefs.poiStyleUnified = DKPrefBool(DKKeyPOICommentStyleUnified);
+        NSString *scaleStr = [defaults stringForKey:@"DYYYDescriptionScale"];
+        CGFloat scale = scaleStr.length > 0 ? [scaleStr floatValue] : 1.0;
+        sPrefs.dyyyDescScale = scale;
+        sPrefs.hasDYYYDescScale = scale > 0.0 && fabs(scale - 1.0) > 0.001;
+        NSString *descColorHex = [defaults stringForKey:@"DYYYDescriptionColor"];
+        sPrefs.hasDYYYDescColor = descColorHex.length > 0;
+        sEpoch = epoch;
+    }
+    return sPrefs;
+}
+
 %group DKExperimentalFeaturesGroup
 
 #pragma mark - 1. Metal 渲染管道极简优化与直通呈现 (Direct-to-Display & Offscreen Elimination)
@@ -14,7 +49,7 @@
 
 - (void)didMoveToWindow {
     %orig;
-    if (self.window && DKPrefBool(DKKeyOptimizeRenderPipeline)) {
+    if (self.window && DKExpCurrentPrefs().optimizeRender) {
         if ([self.layer isKindOfClass:[CAMetalLayer class]]) {
             CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
             metalLayer.presentsWithTransaction = NO;
@@ -33,7 +68,7 @@
 
 - (void)didMoveToWindow {
     %orig;
-    if (self.window && DKPrefBool(DKKeyProMotionFluidScrollEnabled)) {
+    if (self.window && DKExpCurrentPrefs().proMotion) {
         for (UIGestureRecognizer *gesture in self.gestureRecognizers) {
             if ([gesture isKindOfClass:[UIPanGestureRecognizer class]]) {
                 // 提升触控优先级，消除手势仲裁延迟
@@ -195,16 +230,15 @@ static void DKApplyBackdropColorRecursively(UIView *view, UIColor *color, NSInte
     }
 }
 
-static void DKHideVideoGradientsRecursively(UIView *view, NSInteger depth) {
+static void DKHideVideoGradientsRecursively(UIView *view, Class gradientCls, NSInteger depth) {
     if (!view || depth > 8) return;
-    NSString *cls = NSStringFromClass(view.class);
-    if ([cls isEqualToString:@"AWEGradientView"] || [cls containsString:@"AWEGradientView"]) {
-        if (CGRectGetMinY(view.frame) > 400.0 || CGRectGetHeight(view.bounds) > 200.0) {
+    if (gradientCls && [view isKindOfClass:gradientCls]) {
+        if (!view.hidden && (CGRectGetMinY(view.frame) > 400.0 || CGRectGetHeight(view.bounds) > 200.0)) {
             view.hidden = YES;
         }
     }
     for (UIView *sub in view.subviews) {
-        DKHideVideoGradientsRecursively(sub, depth + 1);
+        DKHideVideoGradientsRecursively(sub, gradientCls, depth + 1);
     }
 }
 
@@ -257,27 +291,21 @@ static BOOL DKIsHorizontalVideo(AWEPlayVideoViewController *controller) {
 %hook AWEAwemeModel
 
 - (NSUInteger)awe_playerBackgroundViewShowType {
+    DKExpPrefs p = DKExpCurrentPrefs();
     // 1. 如果 DYYY 已经配置了背景色，DYKiller 主动让出控制权，直接走原逻辑/DYYY逻辑
-    if ([[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYVideoBGColor"]) {
-        return %orig;
-    }
-    
+    if (p.hasDYYYBgColor) return %orig;
     // 2. 如果 DYKiller 开启了自定义背景色，激活抖音官方内置的 playerBackgroundView 渲染管线
-    NSInteger style = [[NSUserDefaults standardUserDefaults] integerForKey:DKKeyCustomBackdropColorStyle];
-    if (style > 0) {
-        return 1;
-    }
+    if (p.customBackdrop > 0) return 1;
     return %orig;
 }
 
 - (UIColor *)awe_smartBackgroundColor {
+    DKExpPrefs p = DKExpCurrentPrefs();
     // 1. 如果 DYYY 已经配置了背景色，DYKiller 主动让出控制权
-    if ([[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYVideoBGColor"]) {
-        return %orig;
-    }
+    if (p.hasDYYYBgColor) return %orig;
 
     // 2. 如果 DYKiller 开启了自定义背景色，使用官方通道返回背景颜色
-    NSInteger style = [[NSUserDefaults standardUserDefaults] integerForKey:DKKeyCustomBackdropColorStyle];
+    NSInteger style = p.customBackdrop;
     if (style == 1) {
         // 选项 1：优雅石墨深灰 (#191919)
         return [UIColor colorWithRed:25.0/255.0 green:25.0/255.0 blue:25.0/255.0 alpha:1.0];
@@ -314,11 +342,13 @@ static BOOL DKIsHorizontalVideo(AWEPlayVideoViewController *controller) {
 
 - (void)viewDidLayoutSubviews {
     %orig;
-    NSInteger style = [[NSUserDefaults standardUserDefaults] integerForKey:DKKeyCustomBackdropColorStyle];
-    if (style > 0) {
+    if (DKExpCurrentPrefs().customBackdrop > 0) {
         UIView *canvas = self.viewIfLoaded;
         if (canvas) {
-            DKHideVideoGradientsRecursively(canvas, 0);
+            static Class gradientCls;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ gradientCls = NSClassFromString(@"AWEGradientView"); });
+            DKHideVideoGradientsRecursively(canvas, gradientCls, 0);
         }
     }
 }
@@ -331,15 +361,13 @@ static BOOL DKIsHorizontalVideo(AWEPlayVideoViewController *controller) {
 
 - (void)layoutSubviews {
     %orig;
-    NSString *scaleStr = [[NSUserDefaults standardUserDefaults] stringForKey:@"DYYYDescriptionScale"];
-    CGFloat scale = scaleStr.length > 0 ? [scaleStr floatValue] : 1.0;
-    if (scale > 0.0 && fabs(scale - 1.0) > 0.001) {
-        // 递归对所有子视图中的按钮或截断视图应用等比缩放
-        for (UIView *sub in self.subviews) {
-            if ([sub isKindOfClass:[UIButton class]] || [NSStringFromClass(sub.class) containsString:@"Button"] || [NSStringFromClass(sub.class) containsString:@"Expand"]) {
-                if (CGAffineTransformEqualToTransform(sub.transform, CGAffineTransformIdentity)) {
-                    sub.transform = CGAffineTransformMakeScale(scale, scale);
-                }
+    DKExpPrefs p = DKExpCurrentPrefs();
+    if (!p.hasDYYYDescScale) return;
+    CGFloat scale = p.dyyyDescScale;
+    for (UIView *sub in self.subviews) {
+        if ([sub isKindOfClass:[UIButton class]] || [NSStringFromClass(sub.class) containsString:@"Button"] || [NSStringFromClass(sub.class) containsString:@"Expand"]) {
+            if (CGAffineTransformEqualToTransform(sub.transform, CGAffineTransformIdentity)) {
+                sub.transform = CGAffineTransformMakeScale(scale, scale);
             }
         }
     }
@@ -347,30 +375,13 @@ static BOOL DKIsHorizontalVideo(AWEPlayVideoViewController *controller) {
 
 %end
 
-// 文案统一开关的合成判定，结果按 defaults 纪元缓存：开关关或 DYYY 未配置缩放时，
-// 下面的全局 layoutSubviews hook 只花一次整数比较就返回，不再逐帧分配类名字符串。
-static BOOL DKPOIStyleUnifiedActive(void) {
-    static uint32_t cachedEpoch = UINT32_MAX;
-    static BOOL cachedValue = NO;
-    uint32_t epoch = DKDefaultsEpoch();
-    if (epoch == cachedEpoch) return cachedValue;
-    cachedEpoch = epoch;
-
-    cachedValue = NO;
-    if (DKPrefBool(DKKeyPOICommentStyleUnified)) {
-        NSString *scaleStr = [[NSUserDefaults standardUserDefaults] stringForKey:@"DYYYDescriptionScale"];
-        CGFloat scale = scaleStr.length > 0 ? [scaleStr floatValue] : 1.0;
-        cachedValue = scale > 0.0 && fabs(scale - 1.0) > 0.001;
-    }
-    return cachedValue;
-}
-
 // 针对图文作品标题/文案及同城卡片做 DYYY 字体缩放与颜色统一
 %hook UIView
 
 - (void)layoutSubviews {
     %orig;
-    if (!DKPOIStyleUnifiedActive()) return;
+    DKExpPrefs p = DKExpCurrentPrefs();
+    if (!p.poiStyleUnified || !p.hasDYYYDescScale) return;
     NSString *cls = NSStringFromClass(self.class);
     if ([cls containsString:@"AWERichAwemeLifeCard"] ||
         [cls containsString:@"POICommentCard"] ||
@@ -378,16 +389,12 @@ static BOOL DKPOIStyleUnifiedActive(void) {
         [cls containsString:@"POIAnchor"] ||
         [cls containsString:@"AWERichAwemeLifeCardImageDescView"]) {
 
-        NSString *scaleStr = [[NSUserDefaults standardUserDefaults] stringForKey:@"DYYYDescriptionScale"];
-        CGFloat scale = scaleStr.length > 0 ? [scaleStr floatValue] : 1.0;
-        if (scale > 0.0 && fabs(scale - 1.0) > 0.001) {
-            if (CGAffineTransformEqualToTransform(self.transform, CGAffineTransformIdentity)) {
-                self.transform = CGAffineTransformMakeScale(scale, scale);
-            }
+        CGFloat scale = p.dyyyDescScale;
+        if (CGAffineTransformEqualToTransform(self.transform, CGAffineTransformIdentity)) {
+            self.transform = CGAffineTransformMakeScale(scale, scale);
         }
 
-        NSString *descColorHex = [[NSUserDefaults standardUserDefaults] stringForKey:@"DYYYDescriptionColor"];
-        if (descColorHex.length > 0) {
+        if (p.hasDYYYDescColor) {
             for (UIView *sub in self.subviews) {
                 if ([sub isKindOfClass:[UILabel class]]) {
                     ((UILabel *)sub).alpha = 0.95;

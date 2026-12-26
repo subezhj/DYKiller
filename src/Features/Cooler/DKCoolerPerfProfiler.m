@@ -11,6 +11,7 @@
 #import "DKKeys.h"
 #import "DKUtils.h"
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dirent.h>
 #import <dlfcn.h>
 #import <errno.h>
@@ -53,6 +54,93 @@ static atomic_uint_fast64_t gDKPerfGen   = 0;
 // 主线程心跳（最多 1 个未完成，仅写原子单调时间戳，禁止 dispatch_sync）
 static atomic_bool gDKMainHBInFlight     = false;
 static atomic_uint_fast64_t gDKMainHBSentNs = 0;
+
+// M7 v1.3：帧时短卡顿与播放页元素栈布局耗时无锁累加器（M7 关闭时不建 CADisplayLink，零开销）
+static atomic_uint_fast64_t gDKFrameCount          = 0;
+static atomic_uint_fast64_t gDKHitch20Count        = 0;
+static atomic_uint_fast64_t gDKHitch50Count        = 0;
+static atomic_uint_fast64_t gDKHitchTotalUs        = 0;
+static atomic_uint_fast64_t gDKMaxFrameUs          = 0;
+static atomic_uint_fast64_t gDKStackLayoutCount    = 0;
+static atomic_uint_fast64_t gDKStackLayoutTotalUs  = 0;
+static atomic_uint_fast64_t gDKStackLayoutMaxUs    = 0;
+
+static inline void DKAtomicMaxU64(atomic_uint_fast64_t *slot, uint64_t val) {
+    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    while (val > cur && !atomic_compare_exchange_weak_explicit(slot, &cur, val, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+static void DKResetFrameAndLayoutCounters(void) {
+    atomic_store_explicit(&gDKFrameCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&gDKHitch20Count, 0, memory_order_relaxed);
+    atomic_store_explicit(&gDKHitch50Count, 0, memory_order_relaxed);
+    atomic_store_explicit(&gDKHitchTotalUs, 0, memory_order_relaxed);
+    atomic_store_explicit(&gDKMaxFrameUs, 0, memory_order_relaxed);
+    atomic_store_explicit(&gDKStackLayoutCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&gDKStackLayoutTotalUs, 0, memory_order_relaxed);
+    atomic_store_explicit(&gDKStackLayoutMaxUs, 0, memory_order_relaxed);
+}
+
+void DKPerfRecordStackLayoutNs(uint64_t durationNs) {
+    if (!atomic_load_explicit(&gDKPerfEnabled, memory_order_relaxed) ||
+        atomic_load_explicit(&gDKPerfResigned, memory_order_relaxed)) return;
+    uint64_t us = durationNs / 1000ULL;
+    atomic_fetch_add_explicit(&gDKStackLayoutCount, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gDKStackLayoutTotalUs, us, memory_order_relaxed);
+    DKAtomicMaxU64(&gDKStackLayoutMaxUs, us);
+}
+
+@interface DKPerfFrameMonitor : NSObject
+@property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, assign) CFTimeInterval prevTimestamp;
+- (void)start;
+- (void)pause;
+- (void)resume;
+- (void)stop;
+@end
+
+@implementation DKPerfFrameMonitor
+- (void)start {
+    if (self.displayLink) return;
+    self.prevTimestamp = 0.0;
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
+    [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    self.displayLink = link;
+}
+- (void)pause {
+    self.prevTimestamp = 0.0;
+    self.displayLink.paused = YES;
+}
+- (void)resume {
+    self.prevTimestamp = 0.0;
+    self.displayLink.paused = NO;
+}
+- (void)stop {
+    self.prevTimestamp = 0.0;
+    [self.displayLink invalidate];
+    self.displayLink = nil;
+}
+- (void)onTick:(CADisplayLink *)link {
+    CFTimeInterval ts = link.timestamp;
+    CFTimeInterval prev = self.prevTimestamp;
+    self.prevTimestamp = ts;
+    if (prev <= 0.0 || ts <= prev) return;
+    CFTimeInterval dt = ts - prev;
+    if (dt > 2.0) return; // 过滤前后台切换或系统暂停造成的大间隔
+    uint64_t dtUs = (uint64_t)(dt * 1000000.0);
+    atomic_fetch_add_explicit(&gDKFrameCount, 1, memory_order_relaxed);
+    DKAtomicMaxU64(&gDKMaxFrameUs, dtUs);
+    if (dtUs > 20000ULL) {
+        atomic_fetch_add_explicit(&gDKHitch20Count, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&gDKHitchTotalUs, dtUs - 16667ULL, memory_order_relaxed);
+        if (dtUs > 50000ULL) {
+            atomic_fetch_add_explicit(&gDKHitch50Count, 1, memory_order_relaxed);
+        }
+    }
+}
+@end
+
+static DKPerfFrameMonitor *gDKFrameMonitor = nil;
 
 static uint64_t DKTicksToNs(uint64_t t) {
     static mach_timebase_info_data_t tb;
@@ -177,6 +265,14 @@ typedef struct {
 @property (nonatomic, assign) uint64_t minALogDelta;
 @property (nonatomic, assign) uint64_t minForestDelta;
 @property (nonatomic, assign) uint64_t minGeckoPreloadDelta;
+@property (nonatomic, assign) uint64_t minFrames;
+@property (nonatomic, assign) uint64_t minHitch20;
+@property (nonatomic, assign) uint64_t minHitch50;
+@property (nonatomic, assign) uint64_t minHitchUs;
+@property (nonatomic, assign) uint64_t minMaxFrameUs;
+@property (nonatomic, assign) uint64_t minStackLayouts;
+@property (nonatomic, assign) uint64_t minStackLayoutUs;
+@property (nonatomic, assign) uint64_t minStackLayoutMaxUs;
 
 // 报警状态机
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *hotStreak;
@@ -511,7 +607,7 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
 
     NSDictionary * (^buildPayload)(NSArray *, NSArray *, NSArray *) = ^NSDictionary *(NSArray *wins, NSArray *evts, NSArray *mins) {
         return @{
-            @"schema": @"1.2",
+            @"schema": @"1.3",
             @"build": DK_VERSION,
             @"session": session.sessionID ?: @"",
             @"startUTC": session.startUTC ?: @"",
@@ -537,6 +633,11 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
                 @"gecko_preload_limit": (DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload)) ? (DKCoolerGeckoPreloadHookedMethodCount() ? @"active" : @"uncovered") : @"off",
                 @"gecko_preload_hooked_methods": @(DKCoolerGeckoPreloadHookedMethodCount()),
                 @"gecko_last_cache_mb": @(round(((double)DKCoolerGeckoLastMeasuredBytes() / (1024.0 * 1024.0)) * 10.0) / 10.0),
+                @"m3_bitrate_filtered": @(DKCoolerM3BitrateFilteredCount()),
+                @"m3_single_stream_fallback": @(DKCoolerM3SingleStreamFallbackCount()),
+                @"m3_preload_trimmed": @(DKCoolerM3PreloadTrimmedCount()),
+                @"m3_preload_skipped": @(DKCoolerM3PreloadSkippedCount()),
+                @"frame_hitch_monitor": @"active",
                 @"heimdallr_subdirs": @"uncovered",
             },
             @"errors": @(session.errorCount),
@@ -577,7 +678,7 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
 
     if (!jsonData || jsonData.length > kDKPerfMaxReportBytes) {
         NSDictionary *fallback = @{
-            @"schema": @"1.2",
+            @"schema": @"1.3",
             @"session": session.sessionID ?: @"",
             @"error": @"report_budget_exceeded",
             @"errors": @(session.errorCount),
@@ -997,7 +1098,25 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             });
         }
 
-        // 7. 细窗环写入（附带内存细分字段）
+        // 7. 细窗环写入（附带内存细分 + 帧时短卡顿 + 播放页元素栈布局耗时）
+        uint64_t wFrames = atomic_exchange_explicit(&gDKFrameCount, 0, memory_order_relaxed);
+        uint64_t wHitch20 = atomic_exchange_explicit(&gDKHitch20Count, 0, memory_order_relaxed);
+        uint64_t wHitch50 = atomic_exchange_explicit(&gDKHitch50Count, 0, memory_order_relaxed);
+        uint64_t wHitchUs = atomic_exchange_explicit(&gDKHitchTotalUs, 0, memory_order_relaxed);
+        uint64_t wMaxFrameUs = atomic_exchange_explicit(&gDKMaxFrameUs, 0, memory_order_relaxed);
+        uint64_t wLayouts = atomic_exchange_explicit(&gDKStackLayoutCount, 0, memory_order_relaxed);
+        uint64_t wLayoutUs = atomic_exchange_explicit(&gDKStackLayoutTotalUs, 0, memory_order_relaxed);
+        uint64_t wLayoutMaxUs = atomic_exchange_explicit(&gDKStackLayoutMaxUs, 0, memory_order_relaxed);
+
+        session.minFrames += wFrames;
+        session.minHitch20 += wHitch20;
+        session.minHitch50 += wHitch50;
+        session.minHitchUs += wHitchUs;
+        if (wMaxFrameUs > session.minMaxFrameUs) session.minMaxFrameUs = wMaxFrameUs;
+        session.minStackLayouts += wLayouts;
+        session.minStackLayoutUs += wLayoutUs;
+        if (wLayoutMaxUs > session.minStackLayoutMaxUs) session.minStackLayoutMaxUs = wLayoutMaxUs;
+
         if (continuous && procCpuPct) {
             session.minCpuSum += procCpuPct.doubleValue;
             session.minCpuPeak = MAX(session.minCpuPeak,procCpuPct.doubleValue);
@@ -1032,6 +1151,14 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             @"disk_d": diskDeltaNum ?: [NSNull null],
             @"wkup_d": wkupDeltaNum ?: [NSNull null],
             @"main_pending_ms": mainPendingMs ?: [NSNull null],
+            @"frames": @(wFrames),
+            @"hitches_20ms": @(wHitch20),
+            @"hitches_50ms": @(wHitch50),
+            @"hitch_ms": @(round(((double)wHitchUs / 1000.0) * 10.0) / 10.0),
+            @"max_frame_ms": @(round(((double)wMaxFrameUs / 1000.0) * 10.0) / 10.0),
+            @"stack_layouts": @(wLayouts),
+            @"stack_layout_us": @(wLayoutUs),
+            @"stack_layout_max_us": @(wLayoutMaxUs),
             @"top": top5,
         };
         [session.windows addObject:win];
@@ -1099,6 +1226,14 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 @"ready_partial": @(readyStat.partial),
                 @"hmd_files": @(hmdStat.files),
                 @"hmd_subdirs": @(hmdStat.subdirs),
+                @"frames": @(session.minFrames),
+                @"hitches_20ms": @(session.minHitch20),
+                @"hitches_50ms": @(session.minHitch50),
+                @"hitch_ms": @(round(((double)session.minHitchUs / 1000.0) * 10.0) / 10.0),
+                @"max_frame_ms": @(round(((double)session.minMaxFrameUs / 1000.0) * 10.0) / 10.0),
+                @"stack_layouts": @(session.minStackLayouts),
+                @"stack_layout_us": @(session.minStackLayoutUs),
+                @"stack_layout_max_us": @(session.minStackLayoutMaxUs),
             };
             [session.minutes addObject:minEntry];
             if (session.minutes.count > kDKPerfMaxMinutes) {
@@ -1131,6 +1266,14 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             session.minALogDelta = 0;
             session.minForestDelta = 0;
             session.minGeckoPreloadDelta = 0;
+            session.minFrames = 0;
+            session.minHitch20 = 0;
+            session.minHitch50 = 0;
+            session.minHitchUs = 0;
+            session.minMaxFrameUs = 0;
+            session.minStackLayouts = 0;
+            session.minStackLayoutUs = 0;
+            session.minStackLayoutMaxUs = 0;
 
             DKExportReportJSON(session, NULL);
         }
@@ -1207,6 +1350,9 @@ static void DKStartProfilerOnMain(void) {
     atomic_store_explicit(&gDKPerfEnabled, true, memory_order_release);
     atomic_store_explicit(&gDKPerfResigned, false, memory_order_release);
     atomic_store_explicit(&gDKMainHBInFlight, false, memory_order_release);
+    DKResetFrameAndLayoutCounters();
+    if (!gDKFrameMonitor) gDKFrameMonitor = [DKPerfFrameMonitor new];
+    [gDKFrameMonitor start];
 
     if (!gDKPerfQueue) {
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
@@ -1222,6 +1368,7 @@ static void DKStartProfilerOnMain(void) {
         if (!atomic_load_explicit(&gDKPerfEnabled, memory_order_acquire)) return;
         if (gen != atomic_load_explicit(&gDKPerfGen, memory_order_acquire)) return;
         atomic_store_explicit(&gDKPerfResigned, false, memory_order_release);
+        [gDKFrameMonitor resume];
         dispatch_async(gDKPerfQueue, ^{
             if (!gDKPerfSession || gDKPerfSession.generation != gen) return;
             gDKPerfSession.hasBaseline = NO;
@@ -1235,6 +1382,7 @@ static void DKStartProfilerOnMain(void) {
                                usingBlock:^(__unused NSNotification *note) {
         atomic_store_explicit(&gDKPerfResigned, true, memory_order_release);
         atomic_store_explicit(&gDKMainHBInFlight, false, memory_order_release);
+        [gDKFrameMonitor pause];
         if (!gDKPerfQueue) return;
         dispatch_async(gDKPerfQueue, ^{
             DKCancelTimerLocked();
@@ -1268,6 +1416,9 @@ static void DKStopProfilerOnMain(BOOL shouldExport, void (^completion)(NSString 
     atomic_store_explicit(&gDKPerfEnabled, false, memory_order_release);
     atomic_store_explicit(&gDKPerfResigned, true, memory_order_release);
     atomic_store_explicit(&gDKMainHBInFlight, false, memory_order_release);
+    [gDKFrameMonitor stop];
+    gDKFrameMonitor = nil;
+    DKResetFrameAndLayoutCounters();
     DKRemoveObserversOnMain();
 
     dispatch_queue_t q = gDKPerfQueue;

@@ -21,6 +21,8 @@ BOOL DKPerfIsEnabled(void);
 /// 是否正在执行停止并导出（排空期间禁止重入开启）。
 BOOL DKPerfIsStopping(void);
 void DKPerfBlockEvent(unsigned source, NSString *channel);
+/// 仅在 M7 开启时记录一次播放页元素栈布局耗时（关闭态原子读直接返回，零分配无锁）。
+void DKPerfRecordStackLayoutNs(uint64_t durationNs);
 
 /// 开启或普通关闭本次运行性能采样（普通关闭不额外导出）。
 void DKPerfSetEnabled(BOOL enabled);

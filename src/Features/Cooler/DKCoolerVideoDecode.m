@@ -20,6 +20,19 @@ static atomic_uint_fast64_t gDKM3SingleStreamFallbackCount = 0;
 static atomic_uint_fast64_t gDKM3PreloadTrimmedCount = 0;
 static atomic_uint_fast64_t gDKM3PreloadSkippedCount = 0;
 
+uint64_t DKCoolerM3BitrateFilteredCount(void) {
+    return atomic_load_explicit(&gDKM3BitrateFilteredCount, memory_order_relaxed);
+}
+uint64_t DKCoolerM3SingleStreamFallbackCount(void) {
+    return atomic_load_explicit(&gDKM3SingleStreamFallbackCount, memory_order_relaxed);
+}
+uint64_t DKCoolerM3PreloadTrimmedCount(void) {
+    return atomic_load_explicit(&gDKM3PreloadTrimmedCount, memory_order_relaxed);
+}
+uint64_t DKCoolerM3PreloadSkippedCount(void) {
+    return atomic_load_explicit(&gDKM3PreloadSkippedCount, memory_order_relaxed);
+}
+
 static BOOL DKCoolerPreferHardwareDecodeCached(void) {
     static uint32_t sEpoch = UINT32_MAX;
     static BOOL sVal = NO;

@@ -95,9 +95,22 @@ static void DKInfoCopyShowPrompt(UIView *row, DKInfoCopyKind kind, NSString *tex
 
 @end
 
+static BOOL DKInfoLongPressCopyWanted(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sWanted = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sWanted = DKPrefBool(DKKeyLongPressCopyNickname) || DKPrefBool(DKKeyLongPressCopyDescription);
+        sEpoch = epoch;
+    }
+    return sWanted;
+}
+
 // 按作者 / 文案协议给元素行装长按手势；逐次触摸校验开关与内容，并让祖先长按手势等本手势失败后再识别。
 void DKInfoLongPressCopyApplyStack(AWEElementStackView *stack) {
-    if (!DKPrefBool(DKKeyLongPressCopyNickname) && !DKPrefBool(DKKeyLongPressCopyDescription)) return;
+    if (!DKInfoLongPressCopyWanted()) return;
+    NSString *a11y = stack.accessibilityLabel;
+    if ([a11y isEqualToString:@"right"] || [a11y isEqualToString:@"bottom"]) return;
     DKInfoCopyHandler *handler = [DKInfoCopyHandler shared];
     for (UIView *row in stack.arrangedSubviews) {
         if (objc_getAssociatedObject(row, kDKInfoCopyGestureKey) || DKInfoCopyKindOfRow(row) == DKInfoCopyNone) continue;

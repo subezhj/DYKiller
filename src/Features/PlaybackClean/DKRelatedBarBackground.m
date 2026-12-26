@@ -34,9 +34,22 @@ static void DKRelatedBarSyncBackdrops(UIView *view, BOOL transparent) {
     }
 }
 
+static BOOL DKRelatedBarTransparentCached(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sEnabled = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sEnabled = DKPrefBool(DKKeyPlaybackBottomBarTransparent);
+        sEpoch = epoch;
+    }
+    return sEnabled;
+}
+
 void DKRelatedBarBackgroundApplyStack(UIView *stack) {
-    BOOL enabled = DKPrefBool(DKKeyPlaybackBottomBarTransparent);
+    BOOL enabled = DKRelatedBarTransparentCached();
     if (!enabled && !gDKRelatedBarBackgroundUsed) return;
+    NSString *a11y = stack.accessibilityLabel;
+    if ([a11y isEqualToString:@"right"] || [a11y isEqualToString:@"left"]) return;
     if (!DKPlaybackCatalogStackIsBottom(stack)) return;
     gDKRelatedBarBackgroundUsed = YES;
     // 清屏页的底部容器放的是倍速等控件，不是相关栏目。

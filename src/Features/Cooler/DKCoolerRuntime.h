@@ -76,6 +76,12 @@ uint64_t DKCoolerForestBlockedHitCount(void);
 uint32_t DKCoolerForestHookedClassCount(void);
 uint32_t DKCoolerForestHookedMethodCount(void);
 
+/// 获取 M3 解码优选与预加载限流的运行时只读计数（供 M7 coverage 诊断）。
+uint64_t DKCoolerM3BitrateFilteredCount(void);
+uint64_t DKCoolerM3SingleStreamFallbackCount(void);
+uint64_t DKCoolerM3PreloadTrimmedCount(void);
+uint64_t DKCoolerM3PreloadSkippedCount(void);
+
 /// 判断目标字符串是否命中纯非核心杂项黑名单（不含团购/收银台，供 M4 与 M6 共用）。
 BOOL DKCoolerIsNonCoreJunkTarget(NSString *target);
 

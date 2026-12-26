@@ -23,11 +23,19 @@ static void (*gRestoreHooks[4])(void);
 static NSUInteger gRestoreCount = 0;
 
 NSInteger DKVideoFullscreenModeValue(void) {
-    NSNumber *stored = [NSUserDefaults.standardUserDefaults objectForKey:DKKeyVideoFullscreenMode];
-    if (stored) {
-        return MAX(0, MIN(stored.integerValue, 2));
+    static uint32_t sEpoch = UINT32_MAX;
+    static NSInteger sMode = 0;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        NSNumber *stored = [NSUserDefaults.standardUserDefaults objectForKey:DKKeyVideoFullscreenMode];
+        if (stored) {
+            sMode = MAX(0, MIN(stored.integerValue, 2));
+        } else {
+            sMode = DKPrefBool(DKKeyVideoFullscreen) ? 1 : 0;
+        }
+        sEpoch = epoch;
     }
-    return DKPrefBool(DKKeyVideoFullscreen) ? 1 : 0;
+    return sMode;
 }
 
 BOOL DKVideoFullscreenOn(void) {
@@ -51,27 +59,41 @@ static BOOL DKDYYYImageLoaded(void) {
 }
 
 BOOL DKVideoGeometryOwnedByDYYY(void) {
-    return DKDYYYImageLoaded()
-        && [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYEnableFullScreen"];
+    if (!DKDYYYImageLoaded()) return NO;
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sOwned = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sOwned = [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYEnableFullScreen"];
+        sEpoch = epoch;
+    }
+    return sOwned;
 }
 
 
 BOOL DKIsSearchDetailView(UIView *view) {
     if (!view) return NO;
+    static Class detailCls;
+    static Class searchCls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        detailCls = NSClassFromString(@"AWEAwemeDetailTableViewController");
+        searchCls = NSClassFromString(@"AWESearchViewController");
+    });
+    if (!detailCls || !searchCls) return NO;
     BOOL inDetail = NO;
     for (UIView *ancestor = view; ancestor; ancestor = ancestor.superview) {
-        if ([ancestor.nextResponder isKindOfClass:NSClassFromString(@"AWEAwemeDetailTableViewController")]) {
+        if ([ancestor.nextResponder isKindOfClass:detailCls]) {
             inDetail = YES;
             break;
         }
     }
     if (!inDetail) return NO;
-    Class searchClass = NSClassFromString(@"AWESearchViewController");
     for (UIResponder *responder = view.nextResponder; responder; responder = responder.nextResponder) {
         if (![responder isKindOfClass:UIViewController.class]) continue;
         UIViewController *controller = (UIViewController *)responder;
         for (UIViewController *entry in controller.navigationController.viewControllers) {
-            if ([entry isKindOfClass:searchClass]) return YES;
+            if ([entry isKindOfClass:searchCls]) return YES;
         }
     }
     return NO;

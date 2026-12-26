@@ -5,6 +5,7 @@
 - [reference/custom-beta153-20261019](https://github.com/subezhj/DYKiller/tree/reference/custom-beta153-20261019)：保留原版本 [`aff2417`](https://github.com/subezhj/DYKiller/commit/aff2417666c3f1e106f3c0eba2609bd688aa8771)，是**尚未合并上游更新的自定义版本**，用于参考和对照。
 - [codex/integrate-upstream-0.6.3](https://github.com/subezhj/DYKiller/tree/codex/integrate-upstream-0.6.3)：整合上游 0.6.3 并保留自定义功能的历史分支，版本号为 `0.6.3-custom1`。
 - [integrate-upstream-0.7.4](https://github.com/subezhj/DYKiller/tree/integrate-upstream-0.7.4)：基于 `codex/integrate-upstream-0.6.3` 继续整合上游 `0.7.4` 并保留自定义功能的分支，版本号为 `0.7.4-custom1`。
+- `0.7.7-custom16` 完成播放页专项优化（视频全屏/页面修饰/实验功能/自定义图标/长按复制/相关栏背景全量接入 `DKDefaultsEpoch` 纪元缓存与类指针缓存，消除关闭态与布局期重复遍历及 `NSUserDefaults`/`NSStringFromClass` 热开销）；M7 升级至 `1.3`，新增仅开启态生效的 `CADisplayLink` 短卡顿（>20ms/>50ms）与 `AWEElementStackView` 布局耗时统计及 M3 命中计数，关闭态保持零开销。
 - `0.7.7-custom15` 彻底解耦单个互动按钮隐藏与 `AWEBaseElementView.hidden`，改为单属主零高度 Auto Layout 约束收拢（保留 `elementClassName` 识别与宿主显隐意图，根治连刷图标重叠）；修复 M3 `preloadAwemeModels:fromIndex:` 盲截与单流 ByteVC2 引擎兜底冲突；播放页右侧/左侧栈合并单轮遍历并接入 `DKDefaultsEpoch` 纪元缓存与零分配图标规则。
 - `0.7.7-custom14` 复核视频切换后的按钮显隐。出现跨行重叠时该栈回退到原生间距。
 - `0.7.7-custom13` 补充收藏按钮识别，隐藏单个互动按钮时收起对应独立行。

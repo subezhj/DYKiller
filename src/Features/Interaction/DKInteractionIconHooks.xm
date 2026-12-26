@@ -2,6 +2,7 @@
 
 #import "DKInteractionIcons.h"
 #import "DKInteractionIconAssets.h"
+#import "DKKeys.h"
 #import "DKUtils.h"
 #import "DouyinHeaders.h"
 #import "DKSVGImage.h"
@@ -18,6 +19,21 @@
 
 static char kDKInteractionIconState;
 static NSHashTable<AWEFeedVideoButton *> *gDKIconButtons;
+static BOOL gDKIconHasActiveReplacement = NO;
+
+static BOOL DKIconAnyCustomStyleActive(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static BOOL sActive = NO;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        sActive = DKPrefInteger(DKKeyInteractionLikeStyle) != 0
+            || DKPrefInteger(DKKeyInteractionCommentStyle) != 0
+            || DKPrefInteger(DKKeyInteractionFavoriteStyle) != 0
+            || DKPrefInteger(DKKeyInteractionShareStyle) != 0;
+        sEpoch = epoch;
+    }
+    return sActive;
+}
 
 static BOOL DKIconButtonInScope(AWEFeedVideoButton *button) {
     if (!DKPlayInteractionControllerForView(button)) return NO;
@@ -46,6 +62,7 @@ static void DKIconRestore(DKInteractionIconState *state) {
 
 static void DKIconApply(AWEFeedVideoButton *button) {
     if (!NSThread.isMainThread) return;
+    if (!DKIconAnyCustomStyleActive() && !gDKIconHasActiveReplacement) return;
     DKInteractionIconSlot slot = DKInteractionIconSlotForName(button.imageNameString);
     BOOL inScope = slot != DKInteractionIconUnknown && DKIconButtonInScope(button);
     DKInteractionIconState *state = DKIconState(button, inScope);
@@ -64,18 +81,21 @@ static void DKIconApply(AWEFeedVideoButton *button) {
     UIImage *image = DKInteractionIconImage(slot, style, view.bounds.size, scale, [button.imageNameString containsString:@"_4_light"]);
     if (!image) { DKIconRestore(state); return; }
     state.replacement = image;
+    gDKIconHasActiveReplacement = YES;
     if (view.image != image) view.image = image;
 }
 
 // 原生 setter 的嵌套调用结束后统一应用；原生方法始终看到自己的最新图片。
 static DKInteractionIconState *DKIconBeginWrite(AWEFeedVideoButton *button) {
     if (!NSThread.isMainThread) return nil;
+    if (!DKIconAnyCustomStyleActive() && !gDKIconHasActiveReplacement) return nil;
     DKInteractionIconState *state = DKIconState(button, DKIconButtonInScope(button));
     if (state && state.depth++ == 0) DKIconRestore(state);
     return state;
 }
 
 static void DKIconEndWrite(AWEFeedVideoButton *button, DKInteractionIconState *state) {
+    if (!state && !DKIconAnyCustomStyleActive() && !gDKIconHasActiveReplacement) return;
     if (state && state.depth) state.depth--;
     DKIconApply(button);
 }
@@ -84,6 +104,7 @@ void DKInteractionIconsRefresh(void) {
     if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ DKInteractionIconsRefresh(); }); return; }
     DKInteractionIconAssetsReload();
     for (AWEFeedVideoButton *button in gDKIconButtons.allObjects) DKIconApply(button);
+    if (!DKIconAnyCustomStyleActive()) gDKIconHasActiveReplacement = NO;
 }
 
 NSDictionary *DKInteractionIconsStatus(void) {

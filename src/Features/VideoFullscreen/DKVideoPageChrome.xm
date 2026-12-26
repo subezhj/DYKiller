@@ -14,6 +14,63 @@
 // 覆盖 @3x 像素对齐与亚像素漂移的容差。
 static const CGFloat kDKSignatureTolerance = 0.5;
 
+typedef struct {
+    NSInteger customBackdrop;
+    NSInteger readabilityTarget;
+    NSInteger captionContrast;
+    CGFloat bottomLiftOffset;
+    BOOL forceNativeAVPlayer;
+    BOOL optimizeRenderPipeline;
+    BOOL zenFeedUI;
+    BOOL metalSharpening;
+    BOOL metalVibrant;
+} DKChromePrefs;
+
+static DKChromePrefs DKChromeCurrentPrefs(void) {
+    static uint32_t sEpoch = UINT32_MAX;
+    static DKChromePrefs sPrefs;
+    uint32_t epoch = DKDefaultsEpoch();
+    if (epoch != sEpoch) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        sPrefs.customBackdrop = [defaults integerForKey:DKKeyCustomBackdropColorStyle];
+        NSNumber *targetNum = [defaults objectForKey:DKKeyReadabilityTarget];
+        sPrefs.readabilityTarget = MAX(0, MIN(targetNum ? targetNum.integerValue : 2, 2));
+        NSNumber *contrastNum = [defaults objectForKey:DKKeyVideoCaptionContrast];
+        sPrefs.captionContrast = MAX(0, MIN(contrastNum ? contrastNum.integerValue : 2, 3));
+        NSNumber *liftNum = [defaults objectForKey:DKKeyInteractionBottomLiftOffset];
+        NSInteger liftIdx = liftNum ? liftNum.integerValue : 2;
+        sPrefs.bottomLiftOffset = (liftIdx >= 1 && liftIdx <= 4) ? (CGFloat)(liftIdx * 4) : 0.0;
+        sPrefs.forceNativeAVPlayer = DKPrefBool(DKKeyForceNativeAVPlayer);
+        sPrefs.optimizeRenderPipeline = DKPrefBool(DKKeyOptimizeRenderPipeline);
+        sPrefs.zenFeedUI = DKPrefBool(DKKeyZenFeedUIEnabled);
+        sPrefs.metalSharpening = DKPrefBool(DKKeyMetalSharpeningEnabled);
+        sPrefs.metalVibrant = DKPrefBool(DKKeyMetalVibrantColorEnabled);
+        sEpoch = epoch;
+    }
+    return sPrefs;
+}
+
+static Class DKChromeGradientClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"AWEGradientView"); });
+    return cls;
+}
+
+static Class DKChromePauseIconClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"AWEAwemePlayVideoPauseIcon"); });
+    return cls;
+}
+
+static Class DKChromeWatermarkClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"AWEAwemePlayletWaterMarkView"); });
+    return cls;
+}
+
 static Class DKMergeClass(void) {
     static Class cls;
     static dispatch_once_t once;
@@ -155,7 +212,7 @@ static void DKRestoreBackdrop(UIView *anchor, UIView *except) {
 // 将 playerBackgroundView 背景色延伸至下方外露祖先；color 为 nil 时还原。
 static void DKSyncBackdrop(id owner, UIView *anchor, UIColor *color) {
     BOOL applied = objc_getAssociatedObject(owner, &kDKBackdropAppliedKey) != nil;
-    NSInteger customStyle = [[NSUserDefaults standardUserDefaults] integerForKey:DKKeyCustomBackdropColorStyle];
+    NSInteger customStyle = DKChromeCurrentPrefs().customBackdrop;
     if (!anchor || (!color && !applied && customStyle <= 0)) return;
 
     UIView *canvas = ((color && (DKVideoFullscreenOn() || customStyle > 0))) ? DKBackdropCanvas(anchor) : nil;
@@ -272,7 +329,7 @@ static UIColor *DKExtractFallbackColorFromController(AWEPlayVideoViewController 
 
 // 优先取显示容器持有的背景层，仅跟随已挂载且可见的背景；自定义深灰/主色自适应时按档位补齐。
 static UIColor *DKPlayerBackdropColor(AWEPlayVideoViewController *controller) {
-    NSInteger customStyle = [[NSUserDefaults standardUserDefaults] integerForKey:DKKeyCustomBackdropColorStyle];
+    NSInteger customStyle = DKChromeCurrentPrefs().customBackdrop;
     if (customStyle == 1) {
         return [UIColor colorWithRed:25.0/255.0 green:25.0/255.0 blue:25.0/255.0 alpha:1.0];
     }
@@ -338,7 +395,7 @@ static void DKApplyMode2AspectFit(UIView *playerView) {
 
 static void DKSyncPlayerBackdrop(AWEPlayVideoViewController *controller) {
     if (DKIsUnderRichContent(controller)) return;
-    NSInteger customStyle = [[NSUserDefaults standardUserDefaults] integerForKey:DKKeyCustomBackdropColorStyle];
+    NSInteger customStyle = DKChromeCurrentPrefs().customBackdrop;
     DKSyncBackdrop(controller, controller.viewIfLoaded,
                    (DKVideoFullscreenOn() || customStyle > 0) ? DKPlayerBackdropColor(controller) : nil);
 }
@@ -346,21 +403,21 @@ static void DKSyncPlayerBackdrop(AWEPlayVideoViewController *controller) {
 %hook AWEPlayVideoViewController
 
 - (NSUInteger)playerType {
-    if (DKPrefBool(DKKeyForceNativeAVPlayer)) {
+    if (DKChromeCurrentPrefs().forceNativeAVPlayer) {
         return 1;
     }
     return %orig;
 }
 
 - (BOOL)useAVPlayer {
-    if (DKPrefBool(DKKeyForceNativeAVPlayer)) {
+    if (DKChromeCurrentPrefs().forceNativeAVPlayer) {
         return YES;
     }
     return %orig;
 }
 
 - (void)setUseAVPlayer:(BOOL)use {
-    if (DKPrefBool(DKKeyForceNativeAVPlayer)) {
+    if (DKChromeCurrentPrefs().forceNativeAVPlayer) {
         use = YES;
     }
     %orig(use);
@@ -381,16 +438,20 @@ static void DKSyncPlayerBackdrop(AWEPlayVideoViewController *controller) {
     DKSyncPlayerBackdrop(self);
     if (DKIsUnderRichContent(self)) return;
 
-    if (DKPrefBool(DKKeyOptimizeRenderPipeline) || DKPrefBool(DKKeyZenFeedUIEnabled) || DKVideoFullscreenOn()) {
+    DKChromePrefs p = DKChromeCurrentPrefs();
+    BOOL fullscreenOn = DKVideoFullscreenOn();
+    if (p.optimizeRenderPipeline || p.zenFeedUI || fullscreenOn) {
         UIView *view = self.viewIfLoaded;
         if (view) {
+            Class gradCls = DKChromeGradientClass();
+            Class pauseCls = p.zenFeedUI ? DKChromePauseIconClass() : Nil;
+            Class wmCls = p.zenFeedUI ? DKChromeWatermarkClass() : Nil;
             for (UIView *sub in view.subviews) {
-                NSString *cls = NSStringFromClass(sub.class);
-                if ([cls isEqualToString:@"AWEGradientView"] ||
+                if (sub.hidden) continue;
+                if ((gradCls && [sub isKindOfClass:gradCls]) ||
                     ([sub isKindOfClass:[UIImageView class]] && CGRectGetHeight(sub.bounds) < 250.0 && CGRectGetMinY(sub.frame) > 500.0) ||
-                    (DKPrefBool(DKKeyZenFeedUIEnabled) &&
-                     ([cls isEqualToString:@"AWEAwemePlayVideoPauseIcon"] ||
-                      [cls isEqualToString:@"AWEAwemePlayletWaterMarkView"]))) {
+                    (pauseCls && [sub isKindOfClass:pauseCls]) ||
+                    (wmCls && [sub isKindOfClass:wmCls])) {
                     sub.hidden = YES;
                 }
             }
@@ -409,8 +470,9 @@ static void DKSyncPlayerBackdrop(AWEPlayVideoViewController *controller) {
 
 - (void)didMoveToWindow {
     %orig;
-    BOOL sharpen = DKPrefBool(DKKeyMetalSharpeningEnabled);
-    BOOL vibrant = DKPrefBool(DKKeyMetalVibrantColorEnabled);
+    DKChromePrefs p = DKChromeCurrentPrefs();
+    BOOL sharpen = p.metalSharpening;
+    BOOL vibrant = p.metalVibrant;
 
     if (sharpen || vibrant) {
         NSMutableArray *filters = [NSMutableArray array];
@@ -487,6 +549,7 @@ static char kDKCaptionShadowOpacityKey;
 static char kDKCaptionShadowRadiusKey;
 static char kDKCaptionShadowOffsetKey;
 static char kDKCaptionShadowColorKey;
+static char kDKCaptionShadowLevelKey;
 static char kDKSearchChromeFrameKey;
 static char kDKSearchChromeAppliedFrameKey;
 static char kDKLiveChromeTransformKey;
@@ -972,12 +1035,13 @@ static void DKSyncSearchDetailChrome(UIViewController *interaction) {
 
 - (void)viewDidLayoutSubviews {
     %orig;
-    if (DKPrefBool(DKKeyZenFeedUIEnabled)) {
+    DKChromePrefs p = DKChromeCurrentPrefs();
+    if (p.zenFeedUI) {
         UIView *view = self.viewIfLoaded;
-        if (view) {
+        Class wmCls = DKChromeWatermarkClass();
+        if (view && wmCls) {
             for (UIView *sub in view.subviews) {
-                NSString *cls = NSStringFromClass(sub.class);
-                if ([cls isEqualToString:@"AWEAwemePlayletWaterMarkView"]) {
+                if (!sub.hidden && [sub isKindOfClass:wmCls]) {
                     sub.hidden = YES;
                 }
             }
@@ -1044,15 +1108,7 @@ static void DKSyncSearchDetailChrome(UIViewController *interaction) {
                 if (useFullHeight) {
                     frame.size.height = superviewHeight;
                 } else {
-                    CGFloat liftOffset = 0.0;
-                    NSNumber *liftSetting = [NSUserDefaults.standardUserDefaults objectForKey:DKKeyInteractionBottomLiftOffset];
-                    NSInteger liftIdx = liftSetting ? liftSetting.integerValue : 2;
-                    if (liftIdx == 1) liftOffset = 4.0;
-                    else if (liftIdx == 2) liftOffset = 8.0;
-                    else if (liftIdx == 3) liftOffset = 12.0;
-                    else if (liftIdx == 4) liftOffset = 16.0;
-
-                    frame.size.height = superviewHeight - 75.0 - liftOffset;
+                    frame.size.height = superviewHeight - 75.0 - p.bottomLiftOffset;
                 }
 
                 if (fabs(frame.size.height - view.frame.size.height) > 0.5) {
@@ -1067,18 +1123,19 @@ static void DKSyncSearchDetailChrome(UIViewController *interaction) {
 
 
 static NSInteger DKReadabilityTarget(void) {
-    NSNumber *stored = [NSUserDefaults.standardUserDefaults objectForKey:DKKeyReadabilityTarget];
-    NSInteger target = stored ? stored.integerValue : 2;
-    return MAX(0, MIN(target, 2));
+    return DKChromeCurrentPrefs().readabilityTarget;
 }
 
 static NSInteger DKCaptionContrastLevel(void) {
-    NSNumber *stored = [NSUserDefaults.standardUserDefaults objectForKey:DKKeyVideoCaptionContrast];
-    NSInteger level = stored ? stored.integerValue : 2;
-    return MAX(0, MIN(level, 3));
+    return DKChromeCurrentPrefs().captionContrast;
 }
 
 static void DKSyncCaptionShadow(UIView *caption) {
+    NSInteger level = DKCaptionContrastLevel();
+    NSNumber *applied = objc_getAssociatedObject(caption, &kDKCaptionShadowLevelKey);
+    if (applied && applied.integerValue == level) return;
+    if (!applied && level == 0) return;
+
     CALayer *layer = caption.layer;
     if (!objc_getAssociatedObject(caption, &kDKCaptionShadowOpacityKey)) {
         objc_setAssociatedObject(caption, &kDKCaptionShadowOpacityKey, @(layer.shadowOpacity), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1087,13 +1144,13 @@ static void DKSyncCaptionShadow(UIView *caption) {
         id color = layer.shadowColor ? (__bridge id)layer.shadowColor : NSNull.null;
         objc_setAssociatedObject(caption, &kDKCaptionShadowColorKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    NSInteger level = DKCaptionContrastLevel();
     if (level == 0) {
         layer.shadowOpacity = [objc_getAssociatedObject(caption, &kDKCaptionShadowOpacityKey) floatValue];
         layer.shadowRadius = [objc_getAssociatedObject(caption, &kDKCaptionShadowRadiusKey) doubleValue];
         layer.shadowOffset = [objc_getAssociatedObject(caption, &kDKCaptionShadowOffsetKey) CGSizeValue];
         id color = objc_getAssociatedObject(caption, &kDKCaptionShadowColorKey);
         layer.shadowColor = color == NSNull.null ? nil : (__bridge CGColorRef)color;
+        objc_setAssociatedObject(caption, &kDKCaptionShadowLevelKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
     CGFloat opacity = 0.35 + 0.15 * level;
@@ -1104,6 +1161,7 @@ static void DKSyncCaptionShadow(UIView *caption) {
     if (!CGSizeEqualToSize(layer.shadowOffset, CGSizeMake(0.0, 1.0))) {
         layer.shadowOffset = CGSizeMake(0.0, 1.0);
     }
+    objc_setAssociatedObject(caption, &kDKCaptionShadowLevelKey, @(level), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 %hook AWEPlayInteractionDescriptionLabel
@@ -1198,7 +1256,7 @@ static void DKEnhanceVideoBottomGradient(UIView *view) {
     %orig;
 
     // 如果开启了「非全屏自定义背景」，且当前渐变属于贴底压暗层（minY > 400 或 height > 200），强制隐藏防暗块断层
-    NSInteger customStyle = [[NSUserDefaults standardUserDefaults] integerForKey:DKKeyCustomBackdropColorStyle];
+    NSInteger customStyle = DKChromeCurrentPrefs().customBackdrop;
     if (customStyle > 0) {
         if (CGRectGetMinY(self.frame) > 400.0 || CGRectGetHeight(self.bounds) > 200.0) {
             self.hidden = YES;
