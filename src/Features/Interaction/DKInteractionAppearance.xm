@@ -1,6 +1,7 @@
 // DKInteractionAppearance.xm — 视频右侧互动按钮、头像和听音乐组件的外观定制。
 
 #import "DKInteractionAppearance.h"
+#import "../../Extensions/DKVisibility.h"
 #import "DouyinHeaders.h"
 #import "DKAdjustRange.h"
 #import "DKKeys.h"
@@ -211,12 +212,13 @@ void DKInteractionAppearanceApplyStack(AWEElementStackView *stack) {
                       ^CGFloat(UIView *row) { return DKInteractionRowContentBottom(row); });
     // 上移整栈：栈的 bounds 随之上移，命中范围与显示一致；父视图不裁剪且高度覆盖上移范围。
     DKAdjustTransform(stack, CGAffineTransformMakeTranslation(0, -DKInteractionOffset(stack)));
+    DKExtCheckButtonLayout(stack, buttons);
 }
 
 #pragma mark - 移除
 
 // 「移除」由 DKElementRowHiding 置 hidden 实现：隐藏行不参与命中，右侧栈按抖音原生排布收拢。
-#import "../../Extensions/DKVisibility.h"
+
 
 BOOL DKInteractionRowRemoved(UIView *row) {
     BOOL individual = DKExtButtonRemovalEnabled();

@@ -2,6 +2,7 @@
 #import "DKInteractionIconRules.h"
 #import "DKKeys.h"
 #import "DKVisibility.h"
+#import "DKElementRowHiding.h"
 #import "DKPlaybackClean.h"
 #import "DKSettings.h"
 #import "DKUtils.h"
@@ -99,7 +100,9 @@ static BOOL DKFindSingleButton(UIView *view, AWEFeedVideoButton *__strong *found
     return YES;
 }
 
+static char kKeepNativeSpacing;
 BOOL DKExtRemoveButtonRow(UIView *row) {
+    if (objc_getAssociatedObject(row.superview, &kKeepNativeSpacing)) return NO;
     AWEFeedVideoButton *button = nil;
     if (![row isKindOfClass:%c(AWEBaseElementView)] || !DKFindSingleButton(row, &button) || !button) return NO;
     NSString *key = DKButtonKey(button, NULL);
@@ -129,6 +132,48 @@ static void DKApplyVisibility(AWEFeedVideoButton *button) {
     if ([label isKindOfClass:UILabel.class]) DKHideOwned(label, digits);
     else for (UIView *v in button.subviews)
         if ([v isKindOfClass:UILabel.class]) DKHideOwned(v, digits);
+}
+
+// A reused row can change its button without a button layout pass. Reconcile
+// the children even when their parent was collapsed on the previous video.
+static UIView *DKVisibleButtonRow(UIView *button, UIView *stack) {
+    for (UIView *v = button; v && v != stack; v = v.superview) {
+        if (v.hidden || v.alpha <= 0.01) return nil;
+        if (v.superview == stack) return v;
+    }
+    return nil;
+}
+
+void DKExtCheckButtonLayout(UIStackView *stack, NSArray<UIView *> *buttons) {
+    if (!DKExtButtonRemovalEnabled()) return;
+    for (UIView *button in buttons) DKApplyVisibility((AWEFeedVideoButton *)button);
+    if (!stack.window || objc_getAssociatedObject(stack, &kKeepNativeSpacing)) return;
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        UIView *a = buttons[i], *row = DKVisibleButtonRow(a, stack);
+        if (!row) continue;
+        CGRect first = [a convertRect:a.bounds toView:stack];
+        if (CGRectIsEmpty(first)) continue;
+        for (NSUInteger j = 0; j < i; j++) {
+            UIView *b = buttons[j], *other = DKVisibleButtonRow(b, stack);
+            if (!other || other == row) continue;
+            CGRect second = [b convertRect:b.bounds toView:stack];
+            CGRect overlap = CGRectIntersection(first, second);
+            if (CGRectIsEmpty(overlap) ||
+                overlap.size.height <= MIN(first.size.height, second.size.height) * 0.5 ||
+                overlap.size.width <= MIN(first.size.width, second.size.width) * 0.5) continue;
+
+            // One-way fallback per stack. Never change constraints mid-layout
+            // or retry compaction on every reuse of the same stack.
+            objc_setAssociatedObject(stack, &kKeepNativeSpacing, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            __weak UIStackView *weakStack = stack;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIStackView *current = weakStack;
+                for (UIView *entry in current.arrangedSubviews) DKElementRowSync(entry);
+                [current setNeedsLayout];
+            });
+            return;
+        }
+    }
 }
 
 %hook AWEFeedVideoButton
