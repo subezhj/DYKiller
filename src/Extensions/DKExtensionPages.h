@@ -20,6 +20,8 @@
             DKRow(DKKeyNetworkLoggerEnabled, @"ic_module_outlined_20"),
         ]),
         DKSection(@"播放体验", @[
+            DKRow(DKKeyHideNearbyCapsule, @"ic_module_outlined_20"),
+            DKRow(DKKeyHideFollowingCapsule, @"ic_module_outlined_20"),
             DKRow(DKKeyHideMusicButtonText, @"ic_module_outlined_20"),
             DKRow(DKKeyTransparentMixBar, @"ic_module_outlined_20"),
             DKRow(DKKeyProfileHideVisitorGuide, @"ic_module_outlined_20"),

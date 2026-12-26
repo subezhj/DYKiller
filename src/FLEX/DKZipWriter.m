@@ -1,4 +1,4 @@
-// DKZipWriter.m — 无压缩存储模式 ZIP 写入实现（zlib CRC32，支持 ZIP64 条目计数）。
+// DKZipWriter.m — 按条目选择 Deflate 或原样存储的 ZIP 写入实现（zlib CRC32，支持 ZIP64 条目计数）。
 
 #import "DKZipWriter.h"
 #import <CoreFoundation/CoreFoundation.h>
@@ -30,36 +30,66 @@ static NSError *DKZipError(NSInteger code, NSString *message) {
                            userInfo:@{NSLocalizedDescriptionKey: message ?: @"ZIP failed"}];
 }
 
-static NSData *DKZipLocalHeader(NSData *nameData, uint32_t crc, uint32_t size) {
+// ZIP 方法 8 要求裸 DEFLATE 流。只缓存实际输出，失败或无收益时回退到原始数据。
+static NSData *DKZipDeflate(NSData *content) {
+    z_stream stream = {0};
+    if (deflateInit2(&stream, 5, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) return nil;
+    stream.next_in = (Bytef *)content.bytes;
+    stream.avail_in = (uInt)content.length;
+    NSMutableData *output = [NSMutableData data];
+    Bytef buffer[16384];
+    int status;
+    do {
+        stream.next_out = buffer;
+        stream.avail_out = sizeof(buffer);
+        status = deflate(&stream, Z_FINISH);
+        if (status != Z_OK && status != Z_STREAM_END) break;
+        NSUInteger produced = sizeof(buffer) - stream.avail_out;
+        if (output.length + produced >= content.length) break;
+        [output appendBytes:buffer length:produced];
+        if (status == Z_STREAM_END && stream.avail_in == 0) {
+            deflateEnd(&stream);
+            return output;
+        }
+    } while (status == Z_OK);
+    deflateEnd(&stream);
+    return nil;
+}
+
+typedef struct {
+    uint16_t method;
+    uint32_t crc;
+    uint32_t storedSize;
+    uint32_t originalSize;
+} DKZipEntry;
+
+static void DKZipAppendEntryFields(NSMutableData *d, NSData *nameData, DKZipEntry entry) {
+    DKZipAppendUInt16(d, 0x0800);
+    DKZipAppendUInt16(d, entry.method);
+    DKZipAppendUInt16(d, 0);
+    DKZipAppendUInt16(d, 0);
+    DKZipAppendUInt32(d, entry.crc);
+    DKZipAppendUInt32(d, entry.storedSize);
+    DKZipAppendUInt32(d, entry.originalSize);
+    DKZipAppendUInt16(d, (uint16_t)nameData.length);
+}
+
+static NSData *DKZipLocalHeader(NSData *nameData, DKZipEntry entry) {
     NSMutableData *d = [NSMutableData data];
     DKZipAppendUInt32(d, 0x04034b50);
     DKZipAppendUInt16(d, 20);
-    DKZipAppendUInt16(d, 0x0800);
-    DKZipAppendUInt16(d, 0);
-    DKZipAppendUInt16(d, 0);
-    DKZipAppendUInt16(d, 0);
-    DKZipAppendUInt32(d, crc);
-    DKZipAppendUInt32(d, size);
-    DKZipAppendUInt32(d, size);
-    DKZipAppendUInt16(d, (uint16_t)nameData.length);
+    DKZipAppendEntryFields(d, nameData, entry);
     DKZipAppendUInt16(d, 0);
     [d appendData:nameData];
     return d;
 }
 
-static NSData *DKZipCentralHeader(NSData *nameData, uint32_t crc, uint32_t size, uint32_t offset) {
+static NSData *DKZipCentralHeader(NSData *nameData, DKZipEntry entry, uint32_t offset) {
     NSMutableData *d = [NSMutableData data];
     DKZipAppendUInt32(d, 0x02014b50);
     DKZipAppendUInt16(d, 20);
     DKZipAppendUInt16(d, 20);
-    DKZipAppendUInt16(d, 0x0800);
-    DKZipAppendUInt16(d, 0);
-    DKZipAppendUInt16(d, 0);
-    DKZipAppendUInt16(d, 0);
-    DKZipAppendUInt32(d, crc);
-    DKZipAppendUInt32(d, size);
-    DKZipAppendUInt32(d, size);
-    DKZipAppendUInt16(d, (uint16_t)nameData.length);
+    DKZipAppendEntryFields(d, nameData, entry);
     DKZipAppendUInt16(d, 0);
     DKZipAppendUInt16(d, 0);
     DKZipAppendUInt16(d, 0);
@@ -173,21 +203,28 @@ static NSData *DKZipEndRecords(uint64_t entryCount, uint64_t centralSize, uint64
 
                 uint32_t size = (uint32_t)content.length;
                 uint32_t crc = (uint32_t)crc32(0, content.bytes, (uInt)content.length);
-                NSData *local = DKZipLocalHeader(nameData, crc, size);
-                if (local.length + content.length > UINT32_MAX - offset) {
+                NSData *compressed = nil;
+                if (size > 0 && ![relative.pathExtension.lowercaseString isEqualToString:@"png"]) {
+                    compressed = DKZipDeflate(content);
+                }
+                NSData *payload = compressed ?: content;
+                DKZipEntry entry = { .method = compressed ? Z_DEFLATED : 0, .crc = crc,
+                                     .storedSize = (uint32_t)payload.length, .originalSize = size };
+                NSData *local = DKZipLocalHeader(nameData, entry);
+                if (local.length + payload.length > UINT32_MAX - offset) {
                     entryError = DKZipError(-8, @"ZIP32 data offset overflow");
                     break;
                 }
                 @try {
                     [handle writeData:local];
-                    [handle writeData:content];
+                    [handle writeData:payload];
                 } @catch (NSException *exception) {
                     entryError = DKZipError(-5, exception.reason ?: @"ZIP entry write failed");
                     break;
                 }
-                [central appendData:DKZipCentralHeader(nameData, crc, size, offset)];
+                [central appendData:DKZipCentralHeader(nameData, entry, offset)];
 
-                offset += (uint32_t)(local.length + content.length);
+                offset += (uint32_t)(local.length + payload.length);
                 entryCount++;
                 done++;
                 if (progress) progress((CGFloat)done / (CGFloat)MAX(total, 1));
