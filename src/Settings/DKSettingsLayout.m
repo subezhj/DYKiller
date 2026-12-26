@@ -634,6 +634,7 @@ static NSArray<DKSettingsSection *> *DKBuildMain(void) {
             DKRow(DKKeyCoolerGeckoCleanLive, @"ic_tv_outlined_20"),
             DKRow(DKKeyCoolerGeckoCleanMall, @"ic_bag_outlined_20"),
             DKRow(DKKeyCoolerGeckoCleanExpired, @"ic_trash_outlined_20"),
+            DKRow(DKKeyCoolerGeckoLimitPreload, @"ic_funnel_outlined_20"),
             DKRow(DKKeyCoolerGeckoAutoManage, @"ic_gearsimplify_outlined_20"),
             DKRow(DKKeyCoolerGeckoThresholdMB, @"ic_memorycard_outlined_20"),
             DKRow(DKKeyCoolerGeckoScan, @"ic_videosearch_outlined_20"),
@@ -781,6 +782,7 @@ NSArray<NSString *> *DKSettingsLayoutRequires(NSString *key) {
             DKKeyCoolerGeckoCleanLive: @[ DKKeyCoolerGeckoMgrEnabled ],
             DKKeyCoolerGeckoCleanMall: @[ DKKeyCoolerGeckoMgrEnabled ],
             DKKeyCoolerGeckoCleanExpired: @[ DKKeyCoolerGeckoMgrEnabled ],
+            DKKeyCoolerGeckoLimitPreload: @[ DKKeyCoolerGeckoMgrEnabled ],
             DKKeyCoolerGeckoAutoManage: @[ DKKeyCoolerGeckoMgrEnabled ],
             DKKeyCoolerGeckoThresholdMB: @[ DKKeyCoolerGeckoMgrEnabled, DKKeyCoolerGeckoAutoManage ],
         };

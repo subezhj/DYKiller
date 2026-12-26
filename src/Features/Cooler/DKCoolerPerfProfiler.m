@@ -6,6 +6,7 @@
 // - 严格释放全部 Mach port 与 VM 内存，绝不触碰草稿/登录/IM/dyld 路径。
 
 #import "DKCoolerPerfProfiler.h"
+#import "DKCoolerGeckoManager.h"
 #import "DKCoolerRuntime.h"
 #import "DKKeys.h"
 #import "DKUtils.h"
@@ -110,6 +111,7 @@ typedef struct {
 @property (nonatomic, assign) uint64_t prevSysNs;
 @property (nonatomic, assign) uint64_t prevALogHits;
 @property (nonatomic, assign) uint64_t prevForestHits;
+@property (nonatomic, assign) uint64_t prevGeckoPreloadHits;
 
 // 跨 tick 续扫 VM user_tag 游标与累加器（仅在 KERN_INVALID_ADDRESS 完整扫完时发布）
 @property (nonatomic, assign) vm_address_t vmScanAddr;
@@ -139,6 +141,7 @@ typedef struct {
 @property (nonatomic, assign) uint64_t minWkupDelta;
 @property (nonatomic, assign) uint64_t minALogDelta;
 @property (nonatomic, assign) uint64_t minForestDelta;
+@property (nonatomic, assign) uint64_t minGeckoPreloadDelta;
 
 // 报警状态机
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *hotStreak;
@@ -489,6 +492,9 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
                 @"forest_filter": (DKPrefBool(DKKeyCoolerFilterGeckoChannels) || DKPrefBool(DKKeyCoolerFilterGrouponPreload)) ? @"active" : @"unknown",
                 @"forest_hooked_classes": @(DKCoolerForestHookedClassCount()),
                 @"forest_hooked_methods": @(DKCoolerForestHookedMethodCount()),
+                @"gecko_preload_limit": (DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload)) ? @"active" : @"off",
+                @"gecko_preload_hooked_methods": @(DKCoolerGeckoPreloadHookedMethodCount()),
+                @"gecko_last_cache_mb": @(round(((double)DKCoolerGeckoLastMeasuredBytes() / (1024.0 * 1024.0)) * 10.0) / 10.0),
                 @"heimdallr_subdirs": @"uncovered",
             },
             @"errors": @(session.errorCount),
@@ -895,12 +901,16 @@ static void DKPerformSampleTick(DKPerfSession *session) {
         // 5. Hook 计数器差分
         uint64_t curALog = DKCoolerALogSinkHitCount();
         uint64_t curForest = DKCoolerForestBlockedHitCount();
+        uint64_t curGeckoPre = DKCoolerGeckoPreloadBlockedHitCount();
         uint64_t dALog = (continuous && curALog >= session.prevALogHits) ? (curALog - session.prevALogHits) : 0;
         uint64_t dForest = (continuous && curForest >= session.prevForestHits) ? (curForest - session.prevForestHits) : 0;
+        uint64_t dGeckoPre = (continuous && curGeckoPre >= session.prevGeckoPreloadHits) ? (curGeckoPre - session.prevGeckoPreloadHits) : 0;
         session.prevALogHits = curALog;
         session.prevForestHits = curForest;
+        session.prevGeckoPreloadHits = curGeckoPre;
         session.minALogDelta += dALog;
         session.minForestDelta += dForest;
+        session.minGeckoPreloadDelta += dGeckoPre;
 
         if (continuous && dtSec > 0.0) {
             if ((double)dALog / dtSec >= 100.0) {
@@ -1029,6 +1039,8 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 @"wkup_d": @(session.minWkupDelta),
                 @"alog_d": @(session.minALogDelta),
                 @"forest_d": @(session.minForestDelta),
+                @"gecko_pre_d": @(session.minGeckoPreloadDelta),
+                @"gecko_mb": @(round(((double)DKCoolerGeckoLastMeasuredBytes() / (1024.0 * 1024.0)) * 10.0) / 10.0),
                 @"ready_b_d": readyBytesD ?: [NSNull null],
                 @"ready_f_d": readyFilesD ?: [NSNull null],
                 @"ready_partial": @(readyStat.partial),
@@ -1065,6 +1077,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             session.minWkupDelta = 0;
             session.minALogDelta = 0;
             session.minForestDelta = 0;
+            session.minGeckoPreloadDelta = 0;
 
             DKExportReportJSON(session, NULL);
         }

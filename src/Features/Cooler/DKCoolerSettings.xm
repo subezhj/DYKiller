@@ -205,11 +205,14 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
 
     // M6-Gecko：独立 Gecko 动态资源管理（默认关闭、持久化）
     DKSettingsRegister(DKKeyCoolerGeckoMgrEnabled, ^AWESettingItemModel *{
-        return DKMakeSwitch(
+        AWESettingItemModel *item = DKMakeSwitch(
             DKKeyCoolerGeckoMgrEnabled,
             @"启用 Gecko 动态资源管理",
-            @"独立总开关（默认关闭）：关闭时零扫描、零拦截、零清理 Gecko。永久跳过 .inactive、gurd_internal_packages、TTNetDownloaderTopDir 与团购/POI/订单/支付/混合频道。"
+            @"独立总开关（默认关闭）：关闭时零扫描、零定时器、零拦截、零清理 Gecko。永久跳过 .inactive、gurd_internal_packages、TTNetDownloaderTopDir 与团购/POI/订单/支付/混合频道。"
         );
+        return DKSettingsOnChange(item, ^{
+            DKCoolerGeckoRefreshPreloadFlag();
+        });
     });
     DKSettingsRegister(DKKeyCoolerGeckoCleanLive, ^AWESettingItemModel *{
         return DKMakeSwitch(
@@ -231,6 +234,16 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
             @"清理过期旧版本目录（>24h）",
             @"仅在同一非核心频道存在多个数字版本号且旧版本超过 24 小时未修改时清理旧版本，始终保留最新版本，绝不碰 .inactive。"
         );
+    });
+    DKSettingsRegister(DKKeyCoolerGeckoLimitPreload, ^AWESettingItemModel *{
+        AWESettingItemModel *item = DKMakeSwitch(
+            DKKeyCoolerGeckoLimitPreload,
+            @"限制非必要后台预下载",
+            @"默认关闭（遵守 Gecko 总开关）：仅在无回调纯后台预载入口精确限制直播（live_douyin_*）与非核心 Morphling（activity/hotspot/medical/ecom），完整放行混合频道（morphling_high/normal/life）、主动加载、团购/POI/订单/支付与回调。"
+        );
+        return DKSettingsOnChange(item, ^{
+            DKCoolerGeckoRefreshPreloadFlag();
+        });
     });
     DKSettingsRegister(DKKeyCoolerGeckoAutoManage, ^AWESettingItemModel *{
         return DKMakeSwitch(

@@ -627,6 +627,7 @@ static NSString *const DKKeyCoolerGeckoMgrEnabled      = @"DYKillerCoolerGeckoMg
 static NSString *const DKKeyCoolerGeckoCleanLive       = @"DYKillerCoolerGeckoCleanLive";
 static NSString *const DKKeyCoolerGeckoCleanMall       = @"DYKillerCoolerGeckoCleanMall";
 static NSString *const DKKeyCoolerGeckoCleanExpired    = @"DYKillerCoolerGeckoCleanExpired";
+static NSString *const DKKeyCoolerGeckoLimitPreload    = @"DYKillerCoolerGeckoLimitPreload";
 static NSString *const DKKeyCoolerGeckoAutoManage      = @"DYKillerCoolerGeckoAutoManage";
 static NSString *const DKKeyCoolerGeckoThresholdMB     = @"DYKillerCoolerGeckoThresholdMB";
 static NSString *const DKKeyCoolerGeckoScan            = @"DYKillerCoolerGeckoScan";
