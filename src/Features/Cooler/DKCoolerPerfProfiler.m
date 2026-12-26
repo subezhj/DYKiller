@@ -383,6 +383,9 @@ typedef struct {
 @interface DKPerfSession : NSObject
 @property (nonatomic, assign) uint64_t generation;
 @property (nonatomic, assign) uint64_t mainThreadTid;
+@property (nonatomic, assign) thread_t mainPort;
+@property (nonatomic, assign) uint64_t lastStallNs;
+@property (nonatomic, assign) BOOL samplingStall;
 @property (nonatomic, copy) NSString *sessionID;
 @property (nonatomic, copy) NSString *startUTC;
 @property (nonatomic, assign) uint64_t startNs;
@@ -761,7 +764,8 @@ static BOOL DKWriteAllFD(int fd, const uint8_t *buf, size_t len) {
     return YES;
 }
 
-static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
+static BOOL DKWritePerfJSON(DKPerfSession *session, NSData *jsonData, const char *name) {
+    if (!jsonData.length) return NO;
     NSString *home = NSHomeDirectory();
     if (!home.length) return NO;
 
@@ -779,7 +783,31 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
     int perfFD = openat(docsFD, "DYKillerPerf", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     close(docsFD);
     if (perfFD < 0) return NO;
+    char tmpName[64];
+    snprintf(tmpName, sizeof(tmpName), ".perf_%llu_%u.tmp",
+             (unsigned long long)session.generation, (unsigned int)arc4random());
+    int tmpFD = openat(perfFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (tmpFD < 0) {
+        close(perfFD);
+        return NO;
+    }
 
+    BOOL ok = DKWriteAllFD(tmpFD, (const uint8_t *)jsonData.bytes, jsonData.length);
+    if (close(tmpFD) != 0) ok = NO;
+
+    if (ok) {
+        if (renameat(perfFD, tmpName, perfFD, name) != 0) {
+            ok = NO;
+            unlinkat(perfFD, tmpName, 0);
+        }
+    } else {
+        unlinkat(perfFD, tmpName, 0);
+    }
+    close(perfFD);
+    return ok;
+}
+
+static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
     NSDictionary * (^buildPayload)(NSArray *, NSArray *, NSArray *, NSArray *) = ^NSDictionary *(NSArray *wins, NSArray *evts, NSArray *mins, NSArray *reentry) {
         return @{
             @"schema": @"1.4",
@@ -869,36 +897,10 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
         };
         jsonData = [NSJSONSerialization dataWithJSONObject:fallback options:0 error:nil];
     }
-    if (!jsonData) {
-        close(perfFD);
-        return NO;
-    }
-
-    char tmpName[64];
-    snprintf(tmpName, sizeof(tmpName), ".perf_%llu_%u.tmp",
-             (unsigned long long)session.generation, (unsigned int)arc4random());
-    int tmpFD = openat(perfFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (tmpFD < 0) {
-        close(perfFD);
-        return NO;
-    }
-
-    BOOL ok = DKWriteAllFD(tmpFD, (const uint8_t *)jsonData.bytes, jsonData.length);
-    if (close(tmpFD) != 0) ok = NO;
-
-    if (ok) {
-        if (renameat(perfFD, tmpName, perfFD, "perf_report.json") != 0) {
-            ok = NO;
-            unlinkat(perfFD, tmpName, 0);
-        }
-    } else {
-        unlinkat(perfFD, tmpName, 0);
-    }
-    close(perfFD);
-
+    BOOL ok = DKWritePerfJSON(session, jsonData, "perf_report.json");
     if (ok) {
         session.exportBytes += (uint64_t)jsonData.length;
-        NSString *fullPath = [home stringByAppendingPathComponent:@"Documents/DYKillerPerf/perf_report.json"];
+        NSString *fullPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DYKillerPerf/perf_report.json"];
         session.lastExportPath = fullPath;
         if (pathOut) *pathOut = fullPath;
     }
@@ -946,6 +948,29 @@ static void DKRecordEvent(DKPerfSession *session, NSString *kind, double peakVal
 #pragma mark - 两阶段低耗时 Tick（仅 Top 5 查 pth_name 与安全 dispatch_qaddr）
 
 static void DKRescheduleTimerLocked(DKPerfSession *session, uint64_t delaySec);
+
+static uint64_t DKReadDiag(atomic_uint_fast64_t *slot, BOOL reset) {
+    return reset ? atomic_exchange_explicit(slot, 0, memory_order_relaxed)
+                 : atomic_load_explicit(slot, memory_order_relaxed);
+}
+
+static NSDictionary *DKWindowDiag(BOOL reset) {
+    return @{
+        @"groupon_c2_layouts": @(DKReadDiag(&gDKDiagGrouponC2Layouts, reset)),
+        @"groupon_c2_writes": @(DKReadDiag(&gDKDiagGrouponC2Writes, reset)),
+        @"groupon_c2_us": @(DKReadDiag(&gDKDiagGrouponC2Us, reset)),
+        @"tabbar_layouts": @(DKReadDiag(&gDKDiagTabBarLayouts, reset)),
+        @"tabbar_us": @(DKReadDiag(&gDKDiagTabBarUs, reset)),
+        @"topbar_layouts": @(DKReadDiag(&gDKDiagTopBarLayouts, reset)),
+        @"topbar_us": @(DKReadDiag(&gDKDiagTopBarUs, reset)),
+        @"lynx_layouts": @(DKReadDiag(&gDKDiagLynxLayouts, reset)),
+        @"lynx_us": @(DKReadDiag(&gDKDiagLynxUs, reset)),
+        @"badge_applies": @(DKReadDiag(&gDKDiagBadgeApplies, reset)),
+        @"channel_reloads": @(DKReadDiag(&gDKDiagChannelReloads, reset)),
+        @"sidebar_models": @(DKReadDiag(&gDKDiagSidebarModels, reset)),
+        @"selected_channel": DKPerfCurrentChannel() ?: [NSNull null],
+    };
+}
 
 static void DKPerformSampleTick(DKPerfSession *session) {
     @autoreleasepool {
@@ -1267,24 +1292,13 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             }
         }
 
-        // 6. 异步主线程心跳（记录完成往返延迟 main_hb_lat_ms，零额外派发）
+        // 心跳由独立的 M7 前台定时器派发，常规窗口只读取等待时长。
         NSNumber *mainPendingMs = nil;
         if (atomic_load_explicit(&gDKMainHBInFlight, memory_order_acquire)) {
             uint64_t sent = atomic_load_explicit(&gDKMainHBSentNs, memory_order_relaxed);
             if (tickStartNs > sent) {
                 mainPendingMs = @((tickStartNs - sent) / 1000000ULL);
             }
-        } else {
-            atomic_store_explicit(&gDKMainHBSentNs, tickStartNs, memory_order_relaxed);
-            atomic_store_explicit(&gDKMainHBInFlight, true, memory_order_release);
-            uint64_t sentSnap = tickStartNs;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                uint64_t nowNs = DKMachNowNs();
-                if (nowNs >= sentSnap) {
-                    DKAtomicMaxU64(&gDKMainHBLatMaxMs, (nowNs - sentSnap) / 1000000ULL);
-                }
-                atomic_store_explicit(&gDKMainHBInFlight, false, memory_order_release);
-            });
         }
 
         // 7. 细窗环写入（附带内存细分 + 帧时短卡顿 + 前台 >2s 长卡顿 + Hook 诊断计数）
@@ -1302,18 +1316,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
         uint64_t wLayoutUs = atomic_exchange_explicit(&gDKStackLayoutTotalUs, 0, memory_order_relaxed);
         uint64_t wLayoutMaxUs = atomic_exchange_explicit(&gDKStackLayoutMaxUs, 0, memory_order_relaxed);
 
-        uint64_t wGc2L = atomic_exchange_explicit(&gDKDiagGrouponC2Layouts, 0, memory_order_relaxed);
-        uint64_t wGc2W = atomic_exchange_explicit(&gDKDiagGrouponC2Writes, 0, memory_order_relaxed);
-        uint64_t wGc2Us = atomic_exchange_explicit(&gDKDiagGrouponC2Us, 0, memory_order_relaxed);
-        uint64_t wTbL = atomic_exchange_explicit(&gDKDiagTabBarLayouts, 0, memory_order_relaxed);
-        uint64_t wTbUs = atomic_exchange_explicit(&gDKDiagTabBarUs, 0, memory_order_relaxed);
-        uint64_t wTopL = atomic_exchange_explicit(&gDKDiagTopBarLayouts, 0, memory_order_relaxed);
-        uint64_t wTopUs = atomic_exchange_explicit(&gDKDiagTopBarUs, 0, memory_order_relaxed);
-        uint64_t wLynxL = atomic_exchange_explicit(&gDKDiagLynxLayouts, 0, memory_order_relaxed);
-        uint64_t wLynxUs = atomic_exchange_explicit(&gDKDiagLynxUs, 0, memory_order_relaxed);
-        uint64_t wBadge = atomic_exchange_explicit(&gDKDiagBadgeApplies, 0, memory_order_relaxed);
-        uint64_t wChRel = atomic_exchange_explicit(&gDKDiagChannelReloads, 0, memory_order_relaxed);
-        uint64_t wSbMod = atomic_exchange_explicit(&gDKDiagSidebarModels, 0, memory_order_relaxed);
+
 
         session.minFrames += wFrames;
         session.minHitch20 += wHitch20;
@@ -1375,21 +1378,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             @"stack_layouts": @(wLayouts),
             @"stack_layout_us": @(wLayoutUs),
             @"stack_layout_max_us": @(wLayoutMaxUs),
-            @"diag": @{
-                @"groupon_c2_layouts": @(wGc2L),
-                @"groupon_c2_writes": @(wGc2W),
-                @"groupon_c2_us": @(wGc2Us),
-                @"tabbar_layouts": @(wTbL),
-                @"tabbar_us": @(wTbUs),
-                @"topbar_layouts": @(wTopL),
-                @"topbar_us": @(wTopUs),
-                @"lynx_layouts": @(wLynxL),
-                @"lynx_us": @(wLynxUs),
-                @"badge_applies": @(wBadge),
-                @"channel_reloads": @(wChRel),
-                @"sidebar_models": @(wSbMod),
-                @"selected_channel": DKPerfCurrentChannel() ?: [NSNull null],
-            },
+            @"diag": DKWindowDiag(YES),
             @"top": top5,
         };
         [session.windows addObject:win];
@@ -1537,7 +1526,158 @@ static void DKPerformSampleTick(DKPerfSession *session) {
 
 #pragma mark - 定时器与前后台生命周期管理
 
+#pragma mark - 前台主线程冻结采样（仅 M7 串行队列）
+
+typedef struct {
+    uintptr_t addresses[32];
+    unsigned count;
+    kern_return_t status;
+    uint64_t suspendUs;
+} DKMainStack;
+
+static DKMainStack DKCaptureMainStack(thread_t thread) {
+    DKMainStack stack = {0};
+#if defined(__arm64__)
+    const uintptr_t mask = 0x0000000fffffffffULL;
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    const uint64_t budget = 750000ULL * tb.denom / tb.numer;
+    arm_thread_state64_t state = {0};
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    mach_port_t task = mach_task_self();
+    uint64_t start = mach_absolute_time();
+    stack.status = thread_suspend(thread);
+    if (stack.status != KERN_SUCCESS) return stack;
+
+    // 挂起区只读寄存器和固定大小的栈帧，所有路径统一恢复主线程。
+    stack.status = thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count);
+    if (stack.status == KERN_SUCCESS && count == ARM_THREAD_STATE64_COUNT) {
+        stack.addresses[stack.count++] = arm_thread_state64_get_pc(state) & mask;
+        uintptr_t lr = arm_thread_state64_get_lr(state) & mask;
+        if (lr) stack.addresses[stack.count++] = lr;
+        uintptr_t fp = arm_thread_state64_get_fp(state) & mask;
+        uintptr_t sp = arm_thread_state64_get_sp(state) & mask;
+        while (stack.count < 32 && fp >= sp && fp - sp < 8 * 1024 * 1024 &&
+               fp && !(fp & 15) && mach_absolute_time() - start < budget) {
+            struct { uintptr_t previous, caller; } frame;
+            vm_size_t copied = 0;
+            if (vm_read_overwrite(task, fp, sizeof(frame), (vm_address_t)&frame, &copied)
+                != KERN_SUCCESS || copied != sizeof(frame)) break;
+            uintptr_t caller = frame.caller & mask;
+            if (!caller) break;
+            stack.addresses[stack.count++] = caller;
+            uintptr_t next = frame.previous & mask;
+            if (next <= fp) break;
+            fp = next;
+        }
+    }
+    kern_return_t resumed = thread_resume(thread);
+    if (resumed != KERN_SUCCESS) stack.status = resumed;
+    stack.suspendUs = DKTicksToNs(mach_absolute_time() - start) / 1000;
+#else
+    stack.status = KERN_NOT_SUPPORTED;
+#endif
+    return stack;
+}
+
+static NSArray *DKResolveMainStack(const DKMainStack *stack) {
+    NSMutableArray *frames = [NSMutableArray arrayWithCapacity:stack->count];
+    for (unsigned i = 0; i < stack->count; ++i) {
+        uintptr_t addr = stack->addresses[i];
+        Dl_info info = {0};
+        dladdr((const void *)addr, &info);
+        NSString *image = info.dli_fname ? [NSString stringWithUTF8String:info.dli_fname] : nil;
+        NSString *symbol = info.dli_sname ? [NSString stringWithUTF8String:info.dli_sname] : nil;
+        uintptr_t base = (uintptr_t)(info.dli_saddr ?: info.dli_fbase);
+        [frames addObject:@{
+            @"addr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)addr],
+            @"image": image.lastPathComponent ?: @"",
+            @"symbol": symbol ?: @"",
+            @"offset": base ? @(addr - base) : [NSNull null],
+            @"image_offset": info.dli_fbase ? @(addr - (uintptr_t)info.dli_fbase) : [NSNull null],
+        }];
+    }
+    return frames;
+}
+
+static void DKSampleStall(DKPerfSession *session, uint64_t sent, uint64_t epoch,
+                          NSDictionary *diag, NSMutableArray *samples) {
+    if (!atomic_load(&gDKPerfEnabled) || atomic_load(&gDKPerfResigned) ||
+        session.generation != atomic_load(&gDKPerfGen) || epoch != atomic_load(&gDKPerfBgEpoch)) {
+        session.samplingStall = NO;
+        return;
+    }
+
+    BOOL pending = atomic_load(&gDKMainHBInFlight) && atomic_load(&gDKMainHBSentNs) == sent;
+    uint64_t pendingMs = pending ? (DKMachNowNs() - sent) / NSEC_PER_MSEC : 0;
+    DKMainStack stack = DKCaptureMainStack(session.mainPort);
+    [samples addObject:@{
+        @"main_pending_ms": @(pendingMs),
+        @"suspend_us": @(stack.suspendUs),
+        @"mach_status": @(stack.status),
+        @"frames": DKResolveMainStack(&stack),
+    }];
+    if (samples.count < 3) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), gDKPerfQueue, ^{
+            DKSampleStall(session, sent, epoch, diag, samples);
+        });
+        return;
+    }
+
+    session.samplingStall = NO;
+    NSArray *trace = DKReentryTraceSnapshot();
+    if (trace.count > 40) trace = [trace subarrayWithRange:NSMakeRange(trace.count - 40, 40)];
+    NSDictionary *payload = @{
+        @"build": DK_VERSION,
+        @"session": session.sessionID ?: @"",
+        @"timestamp": @([NSDate date].timeIntervalSince1970),
+        @"selected_channel": diag[@"selected_channel"],
+        @"reentry_trace": trace,
+        @"diag": diag,
+        @"samples": samples,
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:NULL];
+    if (!DKWritePerfJSON(session, data, "stall_stack.json")) session.errorCount++;
+    DKExportReportJSON(session, NULL);
+}
+
+static void DKCheckMainHeartbeat(DKPerfSession *session) {
+    uint64_t now = DKMachNowNs();
+    if (!atomic_load(&gDKMainHBInFlight)) {
+        uint64_t gen = session.generation;
+        uint64_t epoch = atomic_load(&gDKPerfBgEpoch);
+        atomic_store(&gDKMainHBSentNs, now);
+        atomic_store(&gDKMainHBInFlight, true);
+        if (epoch != atomic_load(&gDKPerfBgEpoch)) {
+            atomic_store(&gDKMainHBInFlight, false);
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gen != atomic_load(&gDKPerfGen) || epoch != atomic_load(&gDKPerfBgEpoch)) return;
+            DKAtomicMaxU64(&gDKMainHBLatMaxMs, (DKMachNowNs() - now) / NSEC_PER_MSEC);
+            atomic_store(&gDKMainHBInFlight, false);
+        });
+        return;
+    }
+
+    uint64_t sent = atomic_load(&gDKMainHBSentNs);
+    uint64_t mainPendingMs = (now - sent) / NSEC_PER_MSEC;
+    if (session.samplingStall || mainPendingMs < 2000 || !session.mainPort ||
+        (session.lastStallNs && now - session.lastStallNs < 10ULL * NSEC_PER_SEC)) return;
+    if (!atomic_load(&gDKMainHBInFlight) || atomic_load(&gDKPerfResigned)) return;
+    session.samplingStall = YES;
+    session.lastStallNs = now;
+    DKSampleStall(session, sent, atomic_load(&gDKPerfBgEpoch), DKWindowDiag(NO),
+                  [NSMutableArray arrayWithCapacity:3]);
+}
+
+static dispatch_source_t gDKHeartbeatTimer;
+
 static void DKCancelTimerLocked(void) {
+    if (gDKHeartbeatTimer) {
+        dispatch_source_cancel(gDKHeartbeatTimer);
+        gDKHeartbeatTimer = nil;
+    }
     if (gDKPerfTimer) {
         dispatch_source_cancel(gDKPerfTimer);
         gDKPerfTimer = nil;
@@ -1563,6 +1703,19 @@ static void DKRescheduleTimerLocked(DKPerfSession *session, uint64_t delaySec) {
         if (!strong || expectedGen != atomic_load_explicit(&gDKPerfGen, memory_order_acquire)) return;
         DKPerformSampleTick(strong);
     });
+    // 常规采样间隔为 10–20 秒，无法在用户强杀前捕获冻结现场。
+    gDKHeartbeatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gDKPerfQueue);
+    if (gDKHeartbeatTimer) {
+        dispatch_source_set_timer(gDKHeartbeatTimer, DISPATCH_TIME_NOW,
+                                  200 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(gDKHeartbeatTimer, ^{
+            DKPerfSession *strong = weakSession;
+            if (!strong || expectedGen != atomic_load(&gDKPerfGen) ||
+                !atomic_load(&gDKPerfEnabled) || atomic_load(&gDKPerfResigned)) return;
+            DKCheckMainHeartbeat(strong);
+        });
+        dispatch_resume(gDKHeartbeatTimer);
+    }
     gDKPerfTimer = timer;
     dispatch_resume(timer);
 }
@@ -1581,6 +1734,7 @@ static void DKStartProfilerOnMain(void) {
     // 在主线程一次性获取主线程 tid（供 is_main 精确标记）
     uint64_t mainTid = 0;
     (void)pthread_threadid_np(NULL, &mainTid);
+    thread_t mainPort = pthread_mach_thread_np(pthread_self());
 
     uint64_t gen = atomic_fetch_add_explicit(&gDKPerfGen, 1, memory_order_acq_rel) + 1;
     os_unfair_lock_lock(&gTraceLock);
@@ -1604,6 +1758,7 @@ static void DKStartProfilerOnMain(void) {
     }
 
     DKPerfSession *session = [[DKPerfSession alloc] initWithGeneration:gen mainTid:mainTid];
+    session.mainPort = mainPort;
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     gDKObsActive = [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                                    object:nil
@@ -1613,6 +1768,7 @@ static void DKStartProfilerOnMain(void) {
         if (gen != atomic_load_explicit(&gDKPerfGen, memory_order_acquire)) return;
         atomic_fetch_add_explicit(&gDKPerfBgEpoch, 1, memory_order_acq_rel);
         atomic_store_explicit(&gDKPerfResigned, false, memory_order_release);
+        atomic_store(&gDKMainHBInFlight, false);
         DKPerfRecordReentryEvent(@"app_active", @{ @"ch": DKPerfCurrentChannel() ?: @"" });
         [gDKFrameMonitor resume];
         dispatch_async(gDKPerfQueue, ^{
