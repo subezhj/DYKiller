@@ -1,4 +1,5 @@
 #import "DouyinHeaders.h"
+#import "DKCoolerPerfProfiler.h"
 #import "DKInteractionAppearance.h"
 #import "DKInteractionIconRules.h"
 #import "DKKeys.h"
@@ -19,6 +20,7 @@
 %hook AWELeftSideBarModel
 - (NSArray *)moduleModels {
     NSArray *models = %orig;
+    DKPerfRecordDiagMetric(DKPerfDiagSidebarModels, 0);
     BOOL apps = DKPrefBool(DKKeyExtHideSidebarApps);
     BOOL users = DKPrefBool(DKKeyExtHideSidebarUsers);
     if ((!apps && !users) || ![models isKindOfClass:NSArray.class]) return models;

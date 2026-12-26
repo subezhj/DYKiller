@@ -2,6 +2,7 @@
 // 接管 setHidden: 记录宿主原值并写 YES，在挂入视图树/窗口时补齐；关闭开关后写回原值并触发布局重算。
 
 #import "DKUnreadBadge.h"
+#import "DKCoolerPerfProfiler.h"
 #import "DouyinHeaders.h"
 #import "DKKeys.h"
 #import "DKSettings.h"
@@ -43,6 +44,7 @@ static BOOL DKUnreadBadgeRemoved(UIView *badge) {
 
 // 同步单个红点的接管或交还状态，状态变化时返回其区域容器。
 static UIView *DKUnreadBadgeApply(DUXBadge *badge) {
+    DKPerfRecordDiagMetric(DKPerfDiagBadgeApply, 0);
     UIView *container = nil;
     NSString *key = DKUnreadBadgeRegion(badge, &container);
     if (!key) return nil;

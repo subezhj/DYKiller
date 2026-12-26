@@ -1,6 +1,7 @@
 // DKGlassTabBar.xm — 悬浮玻璃底栏：自建 UITabBar 胶囊 + 独立拍摄圆键，镜像抖音底栏内容、选中态与角标。
 
 #import "DKGlassTabBar.h"
+#import "DKCoolerPerfProfiler.h"
 #import "DKGlassPadElements.h"
 #import "DKDoubleColumnFeed.h"
 #import "DKPlaybackOverlay.h"
@@ -1428,6 +1429,7 @@ UIView *DKGlassTabBarCollapsedHitView(void) {
 %hook AWENormalModeTabBar
 
 - (void)layoutSubviews {
+    uint64_t t0 = DKPerfIsEnabled() ? DKPerfNowNs() : 0;
     %orig;
     // 「移除底栏」优先级最高：整条抖音底栏（含挂在其内的玻璃底栏子视图）一并隐藏，
     // 其余玻璃逻辑短路；关闭时还原我们隐藏过的那一条。
@@ -1437,6 +1439,7 @@ UIView *DKGlassTabBarCollapsedHitView(void) {
             objc_setAssociatedObject(self, &kDKTabBarHiddenByDKKey, @YES,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        if (t0) DKPerfRecordDiagMetric(DKPerfDiagTabBarLayout, DKPerfNowNs() - t0);
         return;
     }
     if (objc_getAssociatedObject(self, &kDKTabBarHiddenByDKKey)) {
@@ -1452,6 +1455,7 @@ UIView *DKGlassTabBarCollapsedHitView(void) {
         }
         DKGlassUpdate(self);
     }
+    if (t0) DKPerfRecordDiagMetric(DKPerfDiagTabBarLayout, DKPerfNowNs() - t0);
 }
 
 // 抖音运行中会自行写 hidden（切页/过场动画），开关开着时一律钉住隐藏。

@@ -1,6 +1,7 @@
 // DKTopChannelFilter.xm — 首页顶栏频道过滤：重建频道时移除已勾选频道，保留主频道与不可删频道。
 
 #import "DouyinHeaders.h"
+#import "DKCoolerPerfProfiler.h"
 #import "DKKeys.h"
 #import "DKTopChannels.h"
 #import "DKUtils.h"
@@ -161,8 +162,21 @@ static void DKTopChannelRecordTitles(AWEFeedChannelManager *manager) {
 
     // 没有要移除的，或移除后顶栏为空：按原参数走。
     if (hidden.count == 0 || keptModels.count == 0 || keptIDs.count == 0) {
+        uint64_t t0 = DKPerfIsEnabled() ? DKPerfNowNs() : 0;
         %orig;
         DKTopChannelRecordTitles(self);
+        if (t0) {
+            NSString *selIn = [selectedChannelID isKindOfClass:NSString.class] ? (NSString *)selectedChannelID : @"";
+            if (selIn.length) DKPerfSetCurrentChannel(selIn);
+            DKPerfRecordDiagMetric(DKPerfDiagChannelReload, 0);
+            DKPerfRecordReentryEvent(@"channel_reload", @{
+                @"sel_in": selIn,
+                @"sel_out": selIn,
+                @"hidden_cnt": @(hidden.count),
+                @"had_groupon": @NO,
+                @"dur_us": @((DKPerfNowNs() - t0) / 1000ULL),
+            });
+        }
         return;
     }
 
@@ -171,8 +185,22 @@ static void DKTopChannelRecordTitles(AWEFeedChannelManager *manager) {
     if ([selected isKindOfClass:NSString.class] && [hidden containsObject:selected]) {
         selected = mainID && [keptIDs containsObject:mainID] ? mainID : keptIDs.firstObject;
     }
+    uint64_t t0 = DKPerfIsEnabled() ? DKPerfNowNs() : 0;
     %orig(keptModels, keptIDs, reloadType, selected);
     DKTopChannelRecordTitles(self);
+    if (t0) {
+        NSString *selIn = [selectedChannelID isKindOfClass:NSString.class] ? (NSString *)selectedChannelID : @"";
+        NSString *selOut = [selected isKindOfClass:NSString.class] ? (NSString *)selected : @"";
+        if (selOut.length) DKPerfSetCurrentChannel(selOut);
+        DKPerfRecordDiagMetric(DKPerfDiagChannelReload, 0);
+        DKPerfRecordReentryEvent(@"channel_reload", @{
+            @"sel_in": selIn,
+            @"sel_out": selOut,
+            @"hidden_cnt": @(hidden.count),
+            @"had_groupon": @([hidden containsObject:@"homepage_groupon"]),
+            @"dur_us": @((DKPerfNowNs() - t0) / 1000ULL),
+        });
+    }
 }
 
 %end

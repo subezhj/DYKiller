@@ -4,6 +4,7 @@
 //
 
 #import "DouyinHeaders.h"
+#import "DKCoolerPerfProfiler.h"
 #import "DKKeys.h"
 #import "DKSettings.h"
 #import "DKUtils.h"
@@ -322,12 +323,14 @@ static BOOL DKControllerIsMainFeed(UIViewController *vc) {
 %hook UILynxView
 
 - (void)layoutSubviews {
+    uint64_t t0 = DKPerfIsEnabled() ? DKPerfNowNs() : 0;
     %orig;
-    if (!DKPrefBool(DKKeyBlockLynxComponents)) return;
-    if (DKViewIsInProtectedBusinessFlow(self)) return;
-    if (DKIsStrictAdLynxParent(self.superview)) {
+    if (DKPrefBool(DKKeyBlockLynxComponents) &&
+        !DKViewIsInProtectedBusinessFlow(self) &&
+        DKIsStrictAdLynxParent(self.superview)) {
         if (!self.hidden) self.hidden = YES;
     }
+    if (t0) DKPerfRecordDiagMetric(DKPerfDiagLynxLayout, DKPerfNowNs() - t0);
 }
 
 %end

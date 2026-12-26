@@ -6,6 +6,7 @@
 //
 
 #import "DKGlassTabBar.h"
+#import "DKCoolerPerfProfiler.h"
 #import <objc/runtime.h>
 #import <math.h>
 
@@ -120,7 +121,10 @@ static void DKExtendGrouponContent(UIView *root) {
         CGFloat barHeight = CGRectGetHeight(glass.bounds);
         if (fabs(CGRectGetMaxY(frame) - (rootHeight - barHeight)) <= 1.0) {
             frame.size.height += barHeight;
-            if (!CGRectEqualToRect(view.frame, frame)) view.frame = frame;
+            if (!CGRectEqualToRect(view.frame, frame)) {
+                view.frame = frame;
+                DKPerfRecordDiagMetric(DKPerfDiagGrouponC2Write, 0);
+            }
         }
         return;
     }
@@ -129,8 +133,15 @@ static void DKExtendGrouponContent(UIView *root) {
 %hook AWEGrouponC2ContainerViewController
 
 - (void)viewWillLayoutSubviews {
+    if (!DKPerfIsEnabled()) {
+        %orig;
+        DKExtendGrouponContent([(UIViewController *)self viewIfLoaded]);
+        return;
+    }
+    uint64_t t0 = DKPerfNowNs();
     %orig;
     DKExtendGrouponContent([(UIViewController *)self viewIfLoaded]);
+    DKPerfRecordDiagMetric(DKPerfDiagGrouponC2Layout, DKPerfNowNs() - t0);
 }
 
 %end

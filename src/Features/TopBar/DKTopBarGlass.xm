@@ -1,6 +1,7 @@
 // DKTopBarGlass.xm — 顶栏液态玻璃：左右入口圆钮、居中频道长胶囊与下拉刷新提示，槽位边距经原生配置驱动。
 
 #import "DKTopBarGlass.h"
+#import "DKCoolerPerfProfiler.h"
 
 #import "DKGlassGuard.h"
 #import "DKAdjustRange.h"
@@ -270,8 +271,10 @@ NSString *DKTopBarGlassStatus(void) {
 %hook AWEFeedTopBarContainer
 
 - (void)layoutSubviews {
+    uint64_t t0 = DKPerfIsEnabled() ? DKPerfNowNs() : 0;
     %orig;
     if (@available(iOS 26.0, *)) DKTopBarGlassSync(self);
+    if (t0) DKPerfRecordDiagMetric(DKPerfDiagTopBarLayout, DKPerfNowNs() - t0);
 }
 
 - (void)didMoveToWindow {
