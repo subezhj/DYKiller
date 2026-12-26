@@ -35,6 +35,7 @@ NSString *DKCoolerGeckoHistoryText(void);
 /// 供 M7 可选诊断只读读取（零磁盘 I/O）：最近一次扫描记录的 gurd_cache 字节数、预下载拦截次数与已挂载方法数。
 uint64_t DKCoolerGeckoLastMeasuredBytes(void);
 uint64_t DKCoolerGeckoPreloadBlockedHitCount(void);
+uint32_t DKMiniHookCount(void);
 uint32_t DKCoolerGeckoPreloadHookedMethodCount(void);
 
 #ifdef __cplusplus

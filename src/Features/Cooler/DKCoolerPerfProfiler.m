@@ -1,4 +1,4 @@
-// DKCoolerPerfProfiler.m — M7 v1.1：轻量级性能分析器（schema v1.1，内存 VM user_tag 拆解 + is_main/安全队列名 + 低耗时两阶段采样）。
+// DKCoolerPerfProfiler.m — M7 v1.2：轻量级性能分析器（schema v1.2，内存 VM user_tag 拆解 + is_main/安全队列名 + 低耗时两阶段采样）。
 //
 // 硬约束：
 // - 无 __attribute__((constructor))，不持久化开启态，OFF 态严格 0 开销；
@@ -54,13 +54,46 @@ static atomic_uint_fast64_t gDKPerfGen   = 0;
 static atomic_bool gDKMainHBInFlight     = false;
 static atomic_uint_fast64_t gDKMainHBSentNs = 0;
 
-static uint64_t DKMachNowNs(void) {
+static uint64_t DKTicksToNs(uint64_t t) {
     static mach_timebase_info_data_t tb;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ mach_timebase_info(&tb); });
-    uint64_t t = mach_absolute_time();
+
     if (tb.denom == 0) return t;
     return (uint64_t)(((__uint128_t)t * (__uint128_t)tb.numer) / (__uint128_t)tb.denom);
+}
+static uint64_t DKMachNowNs(void) { return DKTicksToNs(mach_absolute_time()); }
+#import <os/lock.h>
+static os_unfair_lock gTraceLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray *gTrace;
+static uint64_t gTraceStart;
+void DKPerfBlockEvent(unsigned source, NSString *channel) {
+    if (!atomic_load(&gDKPerfEnabled) || atomic_load(&gDKPerfResigned) || source>2) return;
+    uint64_t gen = atomic_load(&gDKPerfGen);
+    // Map to literals only. Never retain a host string, URL or arbitrary argument.
+    static NSArray *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @[@"screen_cast",@"fe_lynx_survey_feed",@"jiangying-anchor-v2",@"ad_lynx",
+            @"ad_unity",@"aweme_ug_popups",@"gecko_bytecycle_test",@"live_douyin_3x",
+            @"live_douyin_webp",@"formatlive_3x_image",@"z_live_lynx_template",@"morphling_activity",
+            @"morphling_hotspot",@"bdp_startpage_prefetch",@"tma_background_preload",@"tma_silent_predownload"];
+    });
+    NSUInteger idx = [names indexOfObject:channel];
+    if (idx==NSNotFound || !os_unfair_lock_trylock(&gTraceLock)) return;
+    if (atomic_load(&gDKPerfEnabled) && gen==atomic_load(&gDKPerfGen)) {
+        if (gTrace.count>=32) [gTrace removeObjectAtIndex:0];
+        [gTrace addObject:@{@"rel_ms":@((DKMachNowNs()-gTraceStart)/1000000),
+            @"module":@[@"M4",@"M6",@"Mini"][source], @"rule":@"optional_background_batch",
+            @"channel":names[idx]}];
+    }
+    os_unfair_lock_unlock(&gTraceLock);
+}
+static NSArray *DKTraceSnapshot(void) {
+    os_unfair_lock_lock(&gTraceLock);
+    NSArray *copy = [gTrace copy];
+    os_unfair_lock_unlock(&gTraceLock);
+    return copy ?: @[];
 }
 
 #pragma mark - 线程采样数据结构（仅存 C 数值，清理 Mach 资源后再转 ObjC/JSON）
@@ -107,8 +140,8 @@ typedef struct {
 @property (nonatomic, assign) uint64_t prevDiskWritten;
 @property (nonatomic, assign) uint64_t prevIdleWkups;
 @property (nonatomic, assign) uint64_t prevIntrWkups;
-@property (nonatomic, assign) uint64_t prevUserNs;
-@property (nonatomic, assign) uint64_t prevSysNs;
+@property (nonatomic, assign) uint64_t prevUserTicks;
+@property (nonatomic, assign) uint64_t prevSysTicks;
 @property (nonatomic, assign) uint64_t prevALogHits;
 @property (nonatomic, assign) uint64_t prevForestHits;
 @property (nonatomic, assign) uint64_t prevGeckoPreloadHits;
@@ -121,6 +154,8 @@ typedef struct {
 @property (nonatomic, strong) NSMutableData *vmRegionsBuf;
 @property (nonatomic, copy) NSArray<NSDictionary *> *vmLastCompleteTags;
 @property (nonatomic, assign) uint32_t vmCompletedScans;
+@property (nonatomic, copy) NSDictionary *trackedVM;
+@property (nonatomic) uint32_t lastReportedScan;
 
 // 60s 目录采样 + 分钟聚合
 @property (nonatomic, assign) DKDirStat prevReadyStat;
@@ -377,6 +412,10 @@ static void DKAdvanceVMUserTagScan(DKPerfSession *session) {
         [top8 addObject:[d copy]];
     }
     session.vmLastCompleteTags = [top8 copy];
+    session.trackedVM = @{@"cg_data_dirty_b":@(dirtyByTag[VM_MEMORY_COREGRAPHICS_DATA]),
+        @"cg_data_res_b":@(residentByTag[VM_MEMORY_COREGRAPHICS_DATA]),
+        @"malloc_small_dirty_b":@(dirtyByTag[VM_MEMORY_MALLOC_SMALL]),
+        @"malloc_small_res_b":@(residentByTag[VM_MEMORY_MALLOC_SMALL])};
     session.vmCompletedScans += 1;
     DKResetVMScanCursor(session);
 }
@@ -472,7 +511,7 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
 
     NSDictionary * (^buildPayload)(NSArray *, NSArray *, NSArray *) = ^NSDictionary *(NSArray *wins, NSArray *evts, NSArray *mins) {
         return @{
-            @"schema": @"1.1",
+            @"schema": @"1.2",
             @"build": DK_VERSION,
             @"session": session.sessionID ?: @"",
             @"startUTC": session.startUTC ?: @"",
@@ -483,16 +522,19 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
                 @"hw_decode": @(DKPrefBool(DKKeyCoolerPreferHardwareDecode)),
                 @"preload_limit": @(DKPrefBool(DKKeyCoolerLimitPreload)),
                 @"forest_junk": @(DKPrefBool(DKKeyCoolerFilterGeckoChannels)),
-                @"forest_groupon": @(DKPrefBool(DKKeyCoolerFilterGrouponPreload)),
+                @"forest_groupon": @NO, @"mini_preload":@(DKPrefBool(DKKeyCoolerMiniPreload)),
+                @"mini_cache":@(DKPrefBool(DKKeyCoolerMiniCache)),
                 @"effect_sdk": @(DKPrefBool(DKKeyCoolerBlockEffectSDK)),
                 @"auto_clean": @(DKPrefBool(DKKeyCoolerAutoCleanStorage)),
             },
             @"coverage": @{
                 @"alog_sink": DKPrefBool(DKKeyCoolerSilenceLocalLogs) ? @"active" : @"unknown",
-                @"forest_filter": (DKPrefBool(DKKeyCoolerFilterGeckoChannels) || DKPrefBool(DKKeyCoolerFilterGrouponPreload)) ? @"active" : @"unknown",
+                @"forest_filter": !DKPrefBool(DKKeyCoolerFilterGeckoChannels) ? @"off" : DKCoolerForestHookedMethodCount() ? @"active" : @"uncovered",
+                @"mini_preload": !DKPrefBool(DKKeyCoolerMiniPreload) ? @"off" : DKMiniHookCount() ? @"active" : @"uncovered",
+                @"mini_hooked_methods":@(DKMiniHookCount()),
                 @"forest_hooked_classes": @(DKCoolerForestHookedClassCount()),
                 @"forest_hooked_methods": @(DKCoolerForestHookedMethodCount()),
-                @"gecko_preload_limit": (DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload)) ? @"active" : @"off",
+                @"gecko_preload_limit": (DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload)) ? (DKCoolerGeckoPreloadHookedMethodCount() ? @"active" : @"uncovered") : @"off",
                 @"gecko_preload_hooked_methods": @(DKCoolerGeckoPreloadHookedMethodCount()),
                 @"gecko_last_cache_mb": @(round(((double)DKCoolerGeckoLastMeasuredBytes() / (1024.0 * 1024.0)) * 10.0) / 10.0),
                 @"heimdallr_subdirs": @"uncovered",
@@ -501,7 +543,7 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
             @"dropped": @(session.droppedCount),
             @"export_bytes": @(session.exportBytes),
             @"tick_cost_us": @(session.lastTickCostUs),
-            @"minutes": mins,
+            @"minutes": mins, @"blocks":DKTraceSnapshot(), @"cpu_clock":@"mach_ticks_to_ns",
             @"windows": wins,
             @"events": evts,
         };
@@ -535,7 +577,7 @@ static BOOL DKExportReportJSON(DKPerfSession *session, NSString **pathOut) {
 
     if (!jsonData || jsonData.length > kDKPerfMaxReportBytes) {
         NSDictionary *fallback = @{
-            @"schema": @"1.1",
+            @"schema": @"1.2",
             @"session": session.sessionID ?: @"",
             @"error": @"report_budget_exceeded",
             @"errors": @(session.errorCount),
@@ -839,7 +881,7 @@ static void DKPerformSampleTick(DKPerfSession *session) {
         dispatch_once(&rOnce, ^{ rusageFn = (DKProcPidRusageFn)dlsym(RTLD_DEFAULT, "proc_pid_rusage"); });
 
         BOOL rusageOK = NO;
-        uint64_t curDisk = 0, curIdle = 0, curIntr = 0, curUserNs = 0, curSysNs = 0;
+        uint64_t curDisk = 0, curIdle = 0, curIntr = 0, curUserTicks = 0, curSysTicks = 0;
         if (rusageFn) {
             struct rusage_info_v4 ri4;
             memset(&ri4, 0, sizeof(ri4));
@@ -848,8 +890,8 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 curDisk   = ri4.ri_diskio_byteswritten;
                 curIdle   = ri4.ri_pkg_idle_wkups;
                 curIntr   = ri4.ri_interrupt_wkups;
-                curUserNs = ri4.ri_user_time;
-                curSysNs  = ri4.ri_system_time;
+                curUserTicks = ri4.ri_user_time;
+                curSysTicks  = ri4.ri_system_time;
             } else {
                 struct rusage_info_v2 ri2;
                 memset(&ri2, 0, sizeof(ri2));
@@ -858,8 +900,8 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                     curDisk   = ri2.ri_diskio_byteswritten;
                     curIdle   = ri2.ri_pkg_idle_wkups;
                     curIntr   = ri2.ri_interrupt_wkups;
-                    curUserNs = ri2.ri_user_time;
-                    curSysNs  = ri2.ri_system_time;
+                    curUserTicks = ri2.ri_user_time;
+                    curSysTicks  = ri2.ri_system_time;
                 }
             }
         }
@@ -868,12 +910,13 @@ static void DKPerformSampleTick(DKPerfSession *session) {
         if (rusageOK) {
             if (continuous && session.hasPrevRusage &&
                 curDisk >= session.prevDiskWritten &&
-                curUserNs >= session.prevUserNs &&
-                curSysNs >= session.prevSysNs) {
+                curUserTicks >= session.prevUserTicks &&
+                curSysTicks >= session.prevSysTicks) {
                 uint64_t dDisk = curDisk - session.prevDiskWritten;
                 uint64_t dWkup = (curIdle >= session.prevIdleWkups ? curIdle - session.prevIdleWkups : 0)
                                + (curIntr >= session.prevIntrWkups ? curIntr - session.prevIntrWkups : 0);
-                double pCpu = 100.0 * (double)((curUserNs - session.prevUserNs) + (curSysNs - session.prevSysNs)) / (dtSec * 1e9);
+                uint64_t ticks = (curUserTicks - session.prevUserTicks) + (curSysTicks - session.prevSysTicks);
+                double pCpu = 100.0 * (double)DKTicksToNs(ticks) / (dtSec * 1e9);
                 procCpuPct = @(round(pCpu * 10.0) / 10.0);
                 diskDeltaNum = @(dDisk);
                 wkupDeltaNum = @(dWkup);
@@ -894,9 +937,9 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             session.prevDiskWritten = curDisk;
             session.prevIdleWkups = curIdle;
             session.prevIntrWkups = curIntr;
-            session.prevUserNs = curUserNs;
-            session.prevSysNs = curSysNs;
-        }
+            session.prevUserTicks = curUserTicks;
+            session.prevSysTicks = curSysTicks;
+        } else session.hasPrevRusage = NO;
 
         // 5. Hook 计数器差分
         uint64_t curALog = DKCoolerALogSinkHitCount();
@@ -955,10 +998,11 @@ static void DKPerformSampleTick(DKPerfSession *session) {
         }
 
         // 7. 细窗环写入（附带内存细分字段）
-        double effCpu = procCpuPct ? procCpuPct.doubleValue : sumThreadCpuPct;
-        session.minCpuSum += effCpu;
-        if (effCpu > session.minCpuPeak) session.minCpuPeak = effCpu;
-        session.minCpuCount++;
+        if (continuous && procCpuPct) {
+            session.minCpuSum += procCpuPct.doubleValue;
+            session.minCpuPeak = MAX(session.minCpuPeak,procCpuPct.doubleValue);
+            session.minCpuCount++;
+        }
         if (footprintNum) {
             uint64_t fp = footprintNum.unsignedLongLongValue;
             session.minFootprintLast = fp;
@@ -976,6 +1020,8 @@ static void DKPerformSampleTick(DKPerfSession *session) {
             @"dt_ms": @(continuous ? (uint64_t)(dtSec * 1000.0) : 0ULL),
             @"partial": @(threadPartial),
             @"proc_cpu": procCpuPct ?: [NSNull null],
+            @"thread_sum_pct":continuous ? @(round(sumThreadCpuPct*10)/10) : NSNull.null,
+            @"cpu_inconsistent":@(procCpuPct && procCpuPct.doubleValue+2 < sumThreadCpuPct),
             @"footprint": footprintNum ?: [NSNull null],
             @"internal": internalNum ?: [NSNull null],
             @"compressed": compressedNum ?: [NSNull null],
@@ -1017,13 +1063,18 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 }
             }
             session.prevReadyStat = readyStat;
+            NSNumber *hmdDelta = nil;
+            if (hmdStat.valid && !hmdStat.partial && session.prevHmdStat.valid && !session.prevHmdStat.partial)
+                hmdDelta = @((int64_t)hmdStat.bytes-(int64_t)session.prevHmdStat.bytes);
             session.prevHmdStat = hmdStat;
+            BOOL fresh = session.vmCompletedScans != session.lastReportedScan;
+            session.lastReportedScan = session.vmCompletedScans;
 
             double avgCpu = (session.minCpuCount > 0) ? (session.minCpuSum / (double)session.minCpuCount) : 0.0;
             NSDictionary *minEntry = @{
                 @"rel_m": @((tickStartNs - session.startNs) / 60000000000ULL),
-                @"cpu_avg": @(round(avgCpu * 10.0) / 10.0),
-                @"cpu_peak": @(round(session.minCpuPeak * 10.0) / 10.0),
+                @"cpu_avg": session.minCpuCount ? @(round(avgCpu * 10.0) / 10.0) : NSNull.null,
+                @"cpu_peak": session.minCpuCount ? @(round(session.minCpuPeak * 10.0) / 10.0) : NSNull.null,
                 @"mem_last": @(session.minFootprintLast),
                 @"mem_peak": @(session.minFootprintPeak),
                 @"mem_internal": @(session.minInternalLast),
@@ -1035,6 +1086,8 @@ static void DKPerformSampleTick(DKPerfSession *session) {
                 @"mem_tags": vmTop8,
                 @"mem_tags_partial": @(vmPartial),
                 @"mem_tags_scans": @(session.vmCompletedScans),
+                @"vm_trend":fresh ? session.trackedVM : NSNull.null,
+                @"hmd_direct_b_d":hmdDelta ?: NSNull.null,
                 @"disk_d": @(session.minDiskDelta),
                 @"wkup_d": @(session.minWkupDelta),
                 @"alog_d": @(session.minALogDelta),
@@ -1147,6 +1200,10 @@ static void DKStartProfilerOnMain(void) {
     (void)pthread_threadid_np(NULL, &mainTid);
 
     uint64_t gen = atomic_fetch_add_explicit(&gDKPerfGen, 1, memory_order_acq_rel) + 1;
+    os_unfair_lock_lock(&gTraceLock);
+    gTrace = [NSMutableArray arrayWithCapacity:32];
+    gTraceStart = DKMachNowNs();
+    os_unfair_lock_unlock(&gTraceLock);
     atomic_store_explicit(&gDKPerfEnabled, true, memory_order_release);
     atomic_store_explicit(&gDKPerfResigned, false, memory_order_release);
     atomic_store_explicit(&gDKMainHBInFlight, false, memory_order_release);
@@ -1184,6 +1241,8 @@ static void DKStartProfilerOnMain(void) {
             if (gDKPerfSession && gDKPerfSession.generation == gen) {
                 gDKPerfSession.hasBaseline = NO;
                 gDKPerfSession.hasPrevRusage = NO;
+                gDKPerfSession.prevReadyStat = (DKDirStat){0};
+                gDKPerfSession.prevHmdStat = (DKDirStat){0};
                 DKResetVMScanCursor(gDKPerfSession);
             }
         });

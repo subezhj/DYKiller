@@ -24,6 +24,8 @@ static BOOL DKIsProtectedBusinessURL(NSString *urlString) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         protectedPatterns = @[
+            @"xiaohe.cn", @"lotus_ai_doctor", @"morphling_medical",
+            @"/api/apps/", @"tma_", @"bdp_", @"unisus",
             // 团购 / 本地生活 / POI / 订单 / 收银台 / 支付
             @"poi",
             @"life",
@@ -92,7 +94,7 @@ static BOOL DKViewIsInProtectedBusinessFlow(UIView *view) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         protectedClassTokens = @[
-            @"POI", @"Life", @"Groupon", @"Dito",
+            @"POI", @"Life", @"Groupon", @"Dito", @"Xiaohe", @"Doctor", @"BDP", @"TMA",
             @"Order", @"Cashdesk", @"CJPay", @"Pay",
             @"Trade", @"GoodsDetail", @"Shop", @"Mall", @"Cart",
             @"Search", @"Comment", @"Profile", @"Setting",

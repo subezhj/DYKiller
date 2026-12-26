@@ -3,7 +3,7 @@
 // 严格边界：
 // 1. 停止自动裁剪 TTNetDownloaderTopDir、MMKV、BDXBridgeStorage.plist 与 Gecko（gurd_cache）。
 // 2. 过期日志与临时文件仅清理 mtime 超过 10 分钟的历史文件，绝不触碰活跃文件、prepare/*.mmap2 与近期诊断（DYKillerPerf）。
-// 3. 深度清理（特效/模板/端侧模型/小程序）默认关闭，仅用户显式开启时生效。
+// 3. 深度清理（特效/模板/端侧模型）默认关闭，仅用户显式开启时生效。
 // 4. 单飞锁 + 切回前台/到期协作取消，彻底避免后台 I/O 拖慢热启动。
 
 #import "DKCoolerStorageCleaner.h"
@@ -13,6 +13,10 @@
 #import "DKHookLogger.h"
 #import <UIKit/UIKit.h>
 #import <stdatomic.h>
+#import <dirent.h>
+#import <sys/stat.h>
+#import <fcntl.h>
+#import <unistd.h>
 
 static NSString *const kDKCoolerLastCleanTimestampKey = @"DYKillerCoolerLastCleanTimestamp";
 static NSString *const kDKCoolerLastCleanSummaryKey   = @"DYKillerCoolerLastCleanSummary";
@@ -228,14 +232,51 @@ static unsigned long long DKCoolerProcessDirectoryLRU(NSFileManager *fm,
     return reclaimed;
 }
 
-#pragma mark - 分类 3：深度清理（特效 / 模板 / 端侧模型 / 小程序，默认关闭）
+// Only standalone, stale temporary files. Never walk a mini-app package tree.
+static uint64_t DKMiniExpired(BOOL preview) {
+    if (!DKPrefBool(DKKeyCoolerMiniCache) || DKCoolerCleanShouldAbort()) return 0;
+    NSString *path = NSHomeDirectory();
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    for (NSString *part in @[@"Library", @"tma", @"cache", @"tmp"]) {
+        if (fd < 0) return 0;
+        path = [path stringByAppendingPathComponent:part];
+        int next = openat(fd, part.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        close(fd);
+        fd = next;
+    }
+    if (fd < 0) return 0;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return 0; }
+    uint64_t bytes = 0;
+    time_t cutoff = time(NULL) - 7*86400;
+    struct dirent *e;
+    for (int i=0; i<512 && !DKCoolerCleanShouldAbort() && (e=readdir(dir)); i++) {
+        NSString *name = [NSString stringWithUTF8String:e->d_name];
+        if (![name hasSuffix:@".tmp"] || DKCoolerIsProtectedPath([path stringByAppendingPathComponent:name])) continue;
+        NSString *lower = name.lowercaseString;
+        if ([lower containsString:@"order"] || [lower containsString:@"pay"] ||
+            [lower containsString:@"login"] || [lower containsString:@"auth"] ||
+            [lower containsString:@"doctor"] || [lower containsString:@"poi"]) continue;
+        int f = openat(fd, e->d_name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_EXLOCK);
+        if (f < 0) continue;
+        struct stat st, current;
+        if (!fstat(f,&st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_mtime < cutoff &&
+            !fstatat(fd,e->d_name,&current,AT_SYMLINK_NOFOLLOW) && current.st_ino == st.st_ino &&
+            current.st_dev == st.st_dev && !DKCoolerCleanShouldAbort() &&
+            (preview || (DKPrefBool(DKKeyCoolerMiniCache) && !unlinkat(fd,e->d_name,0)))) bytes += st.st_size;
+        close(f);
+    }
+    closedir(dir);
+    return bytes;
+}
+
+#pragma mark - 分类 3：特效、模板和模型
 
 static NSArray<NSString *> *DKCoolerDeepAssetRelPaths(void) {
     return @[
         @"Library/Pitaya",
         @"Documents/com.bytedance.ies-effects",
         @"Documents/generic_template",
-        @"Library/tma",
     ];
 }
 
@@ -334,14 +375,15 @@ void DKCoolerScanStoragePreview(void (^completion)(unsigned long long selectedRe
             deepBytes += DKCoolerProcessDeepDir(fm, [home stringByAppendingPathComponent:rel], YES, &deepFiles);
         }
 
-        unsigned long long selectedTotal = (wantLogs ? logsBytes : 0) + (wantMedia ? mediaBytes : 0) + (wantDeep ? deepBytes : 0);
+        uint64_t mini = DKMiniExpired(YES);
+        unsigned long long selectedTotal = mini + (wantLogs ? logsBytes : 0) + (wantMedia ? mediaBytes : 0) + (wantDeep ? deepBytes : 0);
         NSString *preview = [NSString stringWithFormat:
-            @"按当前开关可清理：%.2f MB\n\n"
+            @"按当前开关可清理：%.2f MB，含小程序临时缓存 %.2f MB\n\n"
             @"• 过期日志/临时 [%@]：%.2f MB（%lu 文件）\n"
             @"• 视频/图片限容 [%@]：%.2f MB（%lu 文件）\n"
             @"• 深度资源/特效 [%@]：%.2f MB（%lu 文件）\n\n"
             @"永久跳过：草稿箱、登录态、IM、Gecko、TTNet、MMKV、BDX 订单快照与近期性能报告。",
-            (double)selectedTotal / (double)kDKCoolerMB,
+            (double)selectedTotal / (double)kDKCoolerMB, (double)mini / kDKCoolerMB,
             wantLogs  ? @"已选" : @"未选", (double)logsBytes  / (double)kDKCoolerMB, (unsigned long)logsFiles,
             wantMedia ? @"已选" : @"未选", (double)mediaBytes / (double)kDKCoolerMB, (unsigned long)mediaFiles,
             wantDeep  ? @"已选" : @"未选", (double)deepBytes  / (double)kDKCoolerMB, (unsigned long)deepFiles];
@@ -357,7 +399,7 @@ static unsigned long long DKCoolerPerformCleanSync(BOOL manual, NSString **summa
     BOOL wantMedia = DKPrefBool(DKKeyCoolerCleanMediaCap);
     BOOL wantDeep  = DKPrefBool(DKKeyCoolerCleanDeepAssets);
 
-    if (!wantLogs && !wantMedia && !wantDeep) {
+    if (!wantLogs && !wantMedia && !wantDeep && !DKPrefBool(DKKeyCoolerMiniCache)) {
         if (summaryOut) *summaryOut = @"未勾选任何清理分类，请先开启「过期日志/临时」或「视频/图片限容」。";
         return 0;
     }
@@ -394,19 +436,20 @@ static unsigned long long DKCoolerPerformCleanSync(BOOL manual, NSString **summa
         }
     }
 
-    unsigned long long totalFreed = logsFreed + mediaFreed + deepFreed;
+    uint64_t mini = DKMiniExpired(NO);
+    unsigned long long totalFreed = mini + logsFreed + mediaFreed + deepFreed;
     BOOL aborted = DKCoolerCleanShouldAbort();
     NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
     fmt.dateFormat = @"MM-dd HH:mm";
     NSString *timeStr = [fmt stringFromDate:[NSDate date]];
     NSString *modeTag = manual ? @"手动" : @"定期";
-    NSString *summary = [NSString stringWithFormat:@"%@ [%@] 释放 %.2f MB（日志 %.2f / 影音 %.2f / 深度 %.2f）%@",
+    NSString *summary = [NSString stringWithFormat:@"%@ [%@] 释放 %.2f MB（日志 %.2f / 影音 %.2f / 深度 %.2f / 小程序 %.2f）%@",
                          timeStr,
                          modeTag,
                          (double)totalFreed / (double)kDKCoolerMB,
                          (double)logsFreed  / (double)kDKCoolerMB,
                          (double)mediaFreed / (double)kDKCoolerMB,
-                         (double)deepFreed  / (double)kDKCoolerMB,
+                         (double)deepFreed  / (double)kDKCoolerMB, (double)mini / kDKCoolerMB,
                          aborted ? @" [切回前台已中止]" : @""];
 
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -496,7 +539,7 @@ static void DKCoolerStorageCleanerInit(void) {
                     if (!DKPrefBool(DKKeyCoolerAutoCleanStorage)) return;
                     if (!DKPrefBool(DKKeyCoolerCleanLogsTemp) &&
                         !DKPrefBool(DKKeyCoolerCleanMediaCap) &&
-                        !DKPrefBool(DKKeyCoolerCleanDeepAssets)) {
+                        !DKPrefBool(DKKeyCoolerCleanDeepAssets) && !DKPrefBool(DKKeyCoolerMiniCache)) {
                         return;
                     }
                     NSTimeInterval last = [[NSUserDefaults standardUserDefaults] doubleForKey:kDKCoolerLastCleanTimestampKey];

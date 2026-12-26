@@ -60,6 +60,8 @@ void DKCoolerRefreshLocalLogsFlag(void);
 
 /// 同步 Forest/Gecko 拦截原子标志（并在首次开启时懒挂载 Hook）。
 void DKCoolerRefreshGeckoFlags(void);
+id DKForestOptionalBatch(id batch);
+void DKForestRegistered(NSString *name);
 
 /// 检查方法参数中是否包含 Block 回调（类型编码为 "@?"）。
 BOOL DKCoolerMethodHasBlockArg(Method method);

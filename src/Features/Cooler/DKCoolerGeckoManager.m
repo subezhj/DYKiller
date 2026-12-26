@@ -1,6 +1,7 @@
 // DKCoolerGeckoManager.m — M6 独立 Gecko 动态资源管理（尝试/成功双冷却 + 纯 C 低分配遍历 + 非必要后台预下载限流）。
 
 #import "DKCoolerGeckoManager.h"
+#import "DKCoolerPerfProfiler.h"
 #import "DKCoolerStorageCleaner.h"
 #import "DKCoolerRuntime.h"
 #import "DKKeys.h"
@@ -140,7 +141,7 @@ static BOOL DKGeckoIsProtectedChannel(NSString *channel) {
     dispatch_once(&once, ^{
         protectedSubstrings = @[
             // 团购 / POI / 本地生活 / 订单 / 支付 / 收银台
-            @"poi_", @"groupon", @"life_", @"nearby_", @"cashdesk",
+            @"lotus_ai_doctor", @"xiaohe", @"medical", @"tma_", @"bdp_", @"poi_", @"groupon", @"life_", @"nearby_", @"cashdesk",
             @"cjpay", @"cjzf", @"pay_", @"order", @"canal_", @"local_service",
             // 核心 UI / 评论 / 搜索 / 个人页 / IM / 播放器 / 运行时 / 混合 Morphling 频道
             @"fe_lynx_main", @"dux_", @"comment_", @"search_", @"profile_",
@@ -192,17 +193,10 @@ static BOOL DKGeckoIsNonEssentialPreloadTarget(NSString *target) {
             @"live_douyin_webp",
             @"formatlive_3x_image",
             @"z_live_lynx_template",
-            // 确认非核心 Morphling 活动/热点/医疗/电商营销（严格排除 morphling_high/normal/life）
-            @"morphling_activity",
-            @"morphling_hotspot",
-            @"morphling_medical",
-            @"morphling_ecom_",
+            @"morphling_activity", @"morphling_hotspot",
         ];
     });
-    for (NSString *tok in exactTokens) {
-        if ([lower containsString:tok]) return YES;
-    }
-    return NO;
+    return [exactTokens containsObject:lower];
 }
 
 #pragma mark - 独立后台预下载限流（DKKeyCoolerGeckoMgrEnabled && DKKeyCoolerGeckoLimitPreload）
@@ -255,60 +249,33 @@ static BOOL DKGeckoCircuitAllowBlock(NSString *rawKey) {
     return allow;
 }
 
-static NSString *DKGeckoExtractPreloadTarget(id obj) {
-    if (!obj) return nil;
-    if ([obj isKindOfClass:NSString.class]) {
-        return DKGeckoIsNonEssentialPreloadTarget((NSString *)obj) ? (NSString *)obj : nil;
-    }
-    if ([obj isKindOfClass:NSURL.class]) {
-        NSString *s = [(NSURL *)obj absoluteString];
-        return DKGeckoIsNonEssentialPreloadTarget(s) ? s : nil;
-    }
-    static SEL sels[5];
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        sels[0] = NSSelectorFromString(@"channel");
-        sels[1] = NSSelectorFromString(@"geckoChannel");
-        sels[2] = NSSelectorFromString(@"urlString");
-        sels[3] = NSSelectorFromString(@"URLString");
-        sels[4] = NSSelectorFromString(@"url");
-    });
-    for (int i = 0; i < 5; i++) {
-        SEL s = sels[i];
-        if (!s || ![obj respondsToSelector:s]) continue;
-        Method m = class_getInstanceMethod(object_getClass(obj), s);
-        if (!m) continue;
-        char ret[8] = {0};
-        method_getReturnType(m, ret, sizeof(ret));
-        if (ret[0] != '@') continue;
-        id val = ((id (*)(id, SEL))objc_msgSend)(obj, s);
-        if ([val isKindOfClass:NSString.class] && DKGeckoIsNonEssentialPreloadTarget((NSString *)val)) return (NSString *)val;
-        if ([val isKindOfClass:NSURL.class]) {
-            NSString *str = [(NSURL *)val absoluteString];
-            if (DKGeckoIsNonEssentialPreloadTarget(str)) return str;
-        }
-    }
-    return nil;
+static atomic_bool gMiniEnabled;
+static atomic_uint gMiniMethods;
+uint32_t DKMiniHookCount(void) { return atomic_load(&gMiniMethods); }
+
+static BOOL DKMiniChannel(NSString *name) {
+    return [name isEqualToString:@"bdp_startpage_prefetch"] ||
+           [name isEqualToString:@"tma_background_preload"] ||
+           [name isEqualToString:@"tma_silent_predownload"];
 }
 
-static id DKGeckoFilterPreloadArray(id input, BOOL *changedOut) {
-    if (![input isKindOfClass:NSArray.class]) return input;
-    NSArray *arr = (NSArray *)input;
-    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:arr.count];
-    BOOL changed = NO;
-    for (id item in arr) {
-        if ([item isKindOfClass:NSString.class] &&
-            DKGeckoIsNonEssentialPreloadTarget((NSString *)item) &&
-            DKGeckoCircuitAllowBlock((NSString *)item)) {
-            changed = YES;
-            atomic_fetch_add_explicit(&gDKGeckoPreloadBlockedCount, 1, memory_order_relaxed);
-            continue;
-        }
-        [kept addObject:item];
+// Only a batch whose every member is known and optional is eligible.
+static id DKOptionalBatch(id input, BOOL mini) {
+    if (!(mini ? atomic_load(&gMiniEnabled) : atomic_load(&gDKGeckoPreloadLimitActive))) return input;
+    if (![input isKindOfClass:NSArray.class] || ![input count] || [input count] > 64) return input;
+    for (id item in input) {
+        if (![item isKindOfClass:NSString.class] ||
+            !(mini ? DKMiniChannel(item) : DKGeckoIsNonEssentialPreloadTarget(item))) return input;
     }
-    if (changedOut) *changedOut = changed;
-    if (!changed) return arr;
-    return [arr isKindOfClass:NSMutableArray.class] ? kept : [kept copy];
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSString *item in input) {
+        if (!DKGeckoCircuitAllowBlock(item)) { [kept addObject:item]; continue; }
+        if (!mini) atomic_fetch_add(&gDKGeckoPreloadBlockedCount, 1);
+        DKPerfBlockEvent(mini ? 2 : 1, item);
+    }
+    if (kept.count == [input count]) return input;
+    if (!kept.count) return nil;
+    return [input isKindOfClass:NSMutableArray.class] ? kept : [kept copy];
 }
 
 static BOOL DKGeckoAllArgsAreObjects(Method m) {
@@ -321,138 +288,78 @@ static BOOL DKGeckoAllArgsAreObjects(Method m) {
     return YES;
 }
 
-static BOOL DKGeckoIsReadOnlyGetter(const char *selName) {
-    if (!selName) return YES;
-    return (strstr(selName, "preloaded") != NULL ||
-            strstr(selName, "Preloaded") != NULL ||
-            strstr(selName, "ForKey") != NULL ||
-            strstr(selName, "ForURL") != NULL ||
-            strstr(selName, "Status") != NULL ||
-            strstr(selName, "State") != NULL ||
-            strstr(selName, "Count") != NULL ||
-            strstr(selName, "Cache") != NULL);
-}
-
-static BOOL DKGeckoHookVoidPreload(NSString *mod, NSString *clsName, SEL sel, BOOL isClassMethod) {
-    Class cls = NSClassFromString(clsName);
+static BOOL DKInstallOptionalBatch(NSString *name, SEL sel, BOOL meta, BOOL mini) {
+    Class cls = NSClassFromString(name);
     if (!cls) return NO;
-    Method m = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
-    if (!m || !DKGeckoAllArgsAreObjects(m) || DKCoolerMethodHasBlockArg(m)) return NO;
-
-    char ret[16] = {0};
-    method_getReturnType(m, ret, sizeof(ret));
-    if (ret[0] != 'v') return NO;
-
-    unsigned int argc = method_getNumberOfArguments(m);
-    __block IMP origIMP = NULL;
-    id block = nil;
-
-    if (argc == 3) {
-        block = ^(id self, id a1) {
-            id f1 = a1;
-            if (atomic_load_explicit(&gDKGeckoPreloadLimitActive, memory_order_relaxed)) {
-                if ([a1 isKindOfClass:NSArray.class] && [(NSArray *)a1 count] > 0) {
-                    BOOL changed = NO;
-                    id cand = DKGeckoFilterPreloadArray(a1, &changed);
-                    if (changed) {
-                        if ([(NSArray *)cand count] == 0) return;
-                        f1 = cand;
-                    }
-                } else {
-                    NSString *hit = DKGeckoExtractPreloadTarget(a1);
-                    if (hit && DKGeckoCircuitAllowBlock(hit)) {
-                        atomic_fetch_add_explicit(&gDKGeckoPreloadBlockedCount, 1, memory_order_relaxed);
-                        return;
-                    }
-                }
-            }
-            if (origIMP) ((void (*)(id, SEL, id))origIMP)(self, sel, f1);
-        };
-    } else if (argc == 4) {
-        block = ^(id self, id a1, id a2) {
-            id f1 = a1, f2 = a2;
-            if (atomic_load_explicit(&gDKGeckoPreloadLimitActive, memory_order_relaxed)) {
-                if ([a1 isKindOfClass:NSArray.class] && [(NSArray *)a1 count] > 0) {
-                    BOOL changed = NO;
-                    id cand = DKGeckoFilterPreloadArray(a1, &changed);
-                    if (changed) {
-                        if ([(NSArray *)cand count] == 0) return;
-                        f1 = cand;
-                    }
-                } else if ([a2 isKindOfClass:NSArray.class] && [(NSArray *)a2 count] > 0) {
-                    BOOL changed = NO;
-                    id cand = DKGeckoFilterPreloadArray(a2, &changed);
-                    if (changed) {
-                        if ([(NSArray *)cand count] == 0) return;
-                        f2 = cand;
-                    }
-                } else {
-                    NSString *hit = DKGeckoExtractPreloadTarget(a1) ?: DKGeckoExtractPreloadTarget(a2);
-                    if (hit && DKGeckoCircuitAllowBlock(hit)) {
-                        atomic_fetch_add_explicit(&gDKGeckoPreloadBlockedCount, 1, memory_order_relaxed);
-                        return;
-                    }
-                }
-            }
-            if (origIMP) ((void (*)(id, SEL, id, id))origIMP)(self, sel, f1, f2);
-        };
-    } else {
-        return NO;
-    }
-
-    return isClassMethod
-        ? DKCoolerReplaceClassMethod(mod, clsName, sel, block, &origIMP)
-        : DKCoolerReplaceInstanceMethod(mod, clsName, sel, block, &origIMP);
+    Method m = class_getInstanceMethod(meta ? object_getClass(cls) : cls, sel);
+    if (!m || method_getNumberOfArguments(m)!=3 || !DKGeckoAllArgsAreObjects(m) ||
+        DKCoolerMethodHasBlockArg(m)) return NO;
+    char ret[8] = {0};
+    method_getReturnType(m,ret,sizeof(ret));
+    if (ret[0]!='v') return NO;
+    __block IMP original = NULL;
+    BOOL forest = !mini && ![name hasPrefix:@"IESGurd"];
+    id wrapper = ^(id receiver, id batch) {
+        if (forest) {
+            id result = DKForestOptionalBatch(batch);
+            if (batch && !result) return;
+            batch = result;
+        }
+        id filtered = DKOptionalBatch(batch,mini);
+        if (batch && !filtered) return;
+        ((void(*)(id,SEL,id))original)(receiver,sel,filtered);
+    };
+    NSString *module = mini ? @"MiniBackground" : @"M6-GeckoPreloadLimit";
+    return meta ? DKCoolerReplaceClassMethod(module,name,sel,wrapper,&original)
+                : DKCoolerReplaceInstanceMethod(module,name,sel,wrapper,&original);
 }
 
-static void DKInstallGeckoPreloadHooksOnce(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *mod = @"M6-GeckoPreloadLimit";
-        // 仅扫描已知后台轮询/预载类，不碰前台按需 IESGurdKit syncResources / fetchResource
-        NSArray<NSString *> *exactPollClasses = @[
-            @"IESGurdPollingManager",
-            @"IESGurdLazyResourcesManager",
-            @"IESForestKit",
-            @"BDXForestKit",
-            @"BDXResourceLoader",
-        ];
-        NSUInteger hooked = 0;
-        for (NSString *clsName in exactPollClasses) {
-            Class cls = NSClassFromString(clsName);
-            if (!cls) continue;
-            for (int pass = 0; pass < 2; pass++) {
-                BOOL isClass = (pass == 1);
-                Class target = isClass ? object_getClass(cls) : cls;
-                unsigned int mCount = 0;
-                Method *methods = class_copyMethodList(target, &mCount);
-                if (!methods) continue;
-                for (unsigned int j = 0; j < mCount; j++) {
-                    SEL sel = method_getName(methods[j]);
-                    const char *sn = sel_getName(sel);
-                    if (!sn || DKGeckoIsReadOnlyGetter(sn)) continue;
-                    if (strncmp(sn, "preload", 7) == 0 ||
-                        strncmp(sn, "prefetch", 8) == 0 ||
-                        strncmp(sn, "pollWith", 8) == 0) {
-                        if (DKGeckoHookVoidPreload(mod, clsName, sel, isClass)) {
-                            hooked++;
-                        }
-                    }
-                }
-                free(methods);
+// Main-thread installation, bounded late-class retries, no global class scans.
+static void DKProbeOptionalBatches(BOOL mini, BOOL force) {
+    static NSMutableSet *installed;
+    static unsigned attempts[2];
+    static BOOL probedGurd;
+    if (!mini && !probedGurd && atomic_load(&gDKGeckoPreloadLimitActive)) {
+        attempts[0] = 0;
+        probedGurd = YES;
+    }
+    if (!force && attempts[mini] >= 4) return;
+    attempts[mini]++;
+    if (!installed) installed = [NSMutableSet set];
+    NSArray *classes = mini ? @[@"BDPPreloadManager",@"BDPPreDownloadManager",@"TMAPreloadManager",@"UnisusPreloadManager"]
+        : @[@"IESGurdPollingManager",@"IESGurdLazyResourcesManager",@"IESForestKit",@"BDXForestKit",@"BDXResourceLoader"];
+    NSArray *selectors = @[@"preloadBackgroundChannels:",@"prefetchBackgroundChannels:",@"preloadSilentChannels:"];
+    for (NSString *name in classes) {
+        if (!mini && [name hasPrefix:@"IESGurd"] && !atomic_load(&gDKGeckoPreloadLimitActive)) continue;
+        if (!NSClassFromString(name)) continue;
+        for (NSString *selector in selectors) for (int meta=0; meta<2; meta++) {
+            NSString *key = [NSString stringWithFormat:@"%@/%@/%d",name,selector,meta];
+            if ([installed containsObject:key]) continue;
+            if (DKInstallOptionalBatch(name,NSSelectorFromString(selector),meta,mini)) {
+                [installed addObject:key];
+                if (!mini && ![name hasPrefix:@"IESGurd"]) DKForestRegistered(name);
+                if (mini) atomic_fetch_add(&gMiniMethods,1);
+                else atomic_fetch_add(&gDKGeckoPreloadHookedMethods,1);
             }
         }
-        atomic_store_explicit(&gDKGeckoPreloadHookedMethods, (uint32_t)hooked, memory_order_relaxed);
-        DKCoolerRecordNote(mod, [NSString stringWithFormat:@"后台非必要预下载限流命中 %lu 个无回调 void 方法", (unsigned long)hooked]);
-    });
+    }
+    uint32_t count = mini ? DKMiniHookCount() : DKCoolerGeckoPreloadHookedMethodCount();
+    if (!mini && !atomic_load(&gDKGeckoPreloadLimitActive)) return;
+    DKCoolerRecordNote(mini ? @"MiniBackground" : @"M6-GeckoPreloadLimit",
+        count ? [NSString stringWithFormat:@"已挂载 %u 个后台批量方法",count] : @"已开启，未覆盖兼容方法，透传");
 }
 
+static void DKRefreshBatches(BOOL force) {
+    BOOL gecko = DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload);
+    BOOL mini = DKPrefBool(DKKeyCoolerMiniPreload);
+    atomic_store(&gDKGeckoPreloadLimitActive,gecko);
+    atomic_store(&gMiniEnabled,mini);
+    if (gecko || DKPrefBool(DKKeyCoolerFilterGeckoChannels)) DKProbeOptionalBatches(NO,force);
+    if (mini) DKProbeOptionalBatches(YES,force);
+}
 void DKCoolerGeckoRefreshPreloadFlag(void) {
-    BOOL active = DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload);
-    atomic_store_explicit(&gDKGeckoPreloadLimitActive, active ? true : false, memory_order_relaxed);
-    if (active) {
-        DKInstallGeckoPreloadHooksOnce();
-    }
+    if (NSThread.isMainThread) DKRefreshBatches(YES);
+    else dispatch_async(dispatch_get_main_queue(), ^{ DKRefreshBatches(YES); });
 }
 
 #pragma mark - 路径安全与官方接口清理
@@ -677,7 +584,7 @@ void DKCoolerGeckoScanPreview(void (^completion)(unsigned long long reclaimableB
                 (double)totalBytes / (double)kDKGeckoMB,
                 (double)inactiveBytes / (double)kDKGeckoMB,
                 mgrOn ? @"已开启" : @"已关闭",
-                (mgrOn && DKPrefBool(DKKeyCoolerGeckoLimitPreload)) ? @"已开启" : @"已关闭",
+                (mgrOn && DKPrefBool(DKKeyCoolerGeckoLimitPreload)) ? (DKCoolerGeckoPreloadHookedMethodCount() ? @"已挂载" : @"已开启，未覆盖") : @"已关闭",
                 (unsigned long long)DKCoolerGeckoPreloadBlockedHitCount(),
                 DKGeckoAutoThresholdBytes() / kDKGeckoMB,
                 (double)selectedBytes / (double)kDKGeckoMB,
@@ -930,14 +837,12 @@ static void DKCoolerGeckoManagerInit(void) {
                     DKCoolerGeckoRunClean(NO, nil);
                 }];
 
-    // 仅当总开关与「限制非必要后台预下载」同时开启时才在启动完成后懒挂载预载限流 Hook
-    if (DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload)) {
-        atomic_store_explicit(&gDKGeckoPreloadLimitActive, true, memory_order_relaxed);
-        [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
-                        object:nil
-                         queue:nil
-                    usingBlock:^(__unused NSNotification *note) {
-                        DKCoolerGeckoRefreshPreloadFlag();
-                    }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(__unused NSNotification *note) {
+            if (DKPrefBool(DKKeyCoolerFilterGeckoChannels) || atomic_load(&gMiniEnabled) || atomic_load(&gDKGeckoPreloadLimitActive)) DKRefreshBatches(NO);
+        }];
+    if (DKPrefBool(DKKeyCoolerFilterGeckoChannels) || DKPrefBool(DKKeyCoolerMiniPreload) ||
+        (DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload))) {
+        dispatch_async(dispatch_get_main_queue(), ^{ DKRefreshBatches(NO); });
     }
 }

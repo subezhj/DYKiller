@@ -46,7 +46,7 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
         AWESettingItemModel *item = DKMakeSwitch(
             DKKeyCoolerFilterGeckoChannels,
             @"非核心资源后台预载拦截",
-            @"仅在 Forest/BDXRL/IESGurd 后台预载与频道同步入口前置剔除投屏、直播、电商、广告弹窗、问卷、剪映锚点与小程序；不拦截用户主动点击的前台按需加载，内置连续 3 次自动熔断放行。"
+            @"仅过滤已识别的非核心后台频道数组，不处理小程序、团购、医疗与前台请求。"
         );
         return DKSettingsOnChange(item, ^{
             DKCoolerRefreshGeckoFlags();
@@ -57,8 +57,8 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
     DKSettingsRegister(DKKeyCoolerFilterGrouponPreload, ^AWESettingItemModel *{
         AWESettingItemModel *item = DKMakeSwitch(
             DKKeyCoolerFilterGrouponPreload,
-            @"团购/收银台后台预载拦截",
-            @"独立拦截 poi_ng_order_center、life_mc_lynx_* 与 fe_lynx_cashdesk* 的后台静默预载（节省 ~14 MB）；不拦截用户主动点开团购/收银台的前台加载。"
+            @"团购/收银台后台预载拦截（暂停）",
+            @"为排查转圈，本版保留设置值，始终放行团购、订单和支付。"
         );
         return DKSettingsOnChange(item, ^{
             DKCoolerRefreshGeckoFlags();
@@ -121,12 +121,21 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
         );
     });
 
-    // M6-3：分类开关 — 深度清理（特效/模型/小程序，默认关闭）
+    DKSettingsRegister(DKKeyCoolerMiniPreload, ^AWESettingItemModel *{
+        return DKSettingsOnChange(DKMakeSwitch(DKKeyCoolerMiniPreload, @"限制小程序后台预加载",
+            @"默认关闭。仅过滤已识别的后台批量预取，不影响推荐卡、主动打开和缓存清理。未匹配兼容方法时放行。"), ^{
+            DKCoolerGeckoRefreshPreloadFlag();
+        });
+    });
+    DKSettingsRegister(DKKeyCoolerMiniCache, ^AWESettingItemModel *{
+        return DKMakeSwitch(DKKeyCoolerMiniCache, @"清理小程序过期缓存",
+            @"默认关闭。仅处理 Library/tma/cache/tmp 下超过 7 天的临时文件，不清应用包、登录数据或设置。");
+    });
     DKSettingsRegister(DKKeyCoolerCleanDeepAssets, ^AWESettingItemModel *{
         return DKMakeSwitch(
             DKKeyCoolerCleanDeepAssets,
-            @"深度清理特效/模型/小程序（默认关）",
-            @"谨慎开启：清理 Pitaya 模型、AR 特效包、模板与小程序缓存；永久跳过未发布草稿、登录态、IM、Gecko 与订单数据。"
+            @"深度清理特效/模型（默认关）",
+            @"谨慎开启：清理 Pitaya 模型、AR 特效包、模板；永久跳过未发布草稿、登录态、IM、Gecko 与订单数据。"
         );
     });
 
@@ -239,7 +248,7 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
         AWESettingItemModel *item = DKMakeSwitch(
             DKKeyCoolerGeckoLimitPreload,
             @"限制非必要后台预下载",
-            @"默认关闭（遵守 Gecko 总开关）：仅在无回调纯后台预载入口精确限制直播（live_douyin_*）与非核心 Morphling（activity/hotspot/medical/ecom），完整放行混合频道（morphling_high/normal/life）、主动加载、团购/POI/订单/支付与回调。"
+            @"受 Gecko 总开关控制，仅限无回调后台频道数组。未覆盖时放行，可在扫描预览或性能报告查看状态。"
         );
         return DKSettingsOnChange(item, ^{
             DKCoolerGeckoRefreshPreloadFlag();
@@ -326,8 +335,16 @@ static void DKCoolerPresentAlert(UIViewController *presenter, NSString *title, N
             @"查看降温模块命中状态",
             @"诊断",
             ^(__unused AWESettingItemModel *row, UIViewController *presenter) {
+                DKCoolerGeckoRefreshPreloadFlag();
+                NSString *(^state)(BOOL,uint32_t) = ^NSString *(BOOL on,uint32_t count){
+                    if (!on) return @"关闭";
+                    return count ? [NSString stringWithFormat:@"已挂载 %u 个方法",count] : @"开启但未覆盖，透传";
+                };
                 NSString *summary = [NSString stringWithFormat:
-                    @"最近保洁：%@\nALog /dev/null 拦截：%llu 次\nForest 预载拦截：%llu 次\n\n%@",
+                    @"小程序：%@\nGecko：%@\nForest：%@\n最近保洁：%@\nALog /dev/null 拦截：%llu 次\nForest 预载拦截：%llu 次\n\n%@",
+                    state(DKPrefBool(DKKeyCoolerMiniPreload),DKMiniHookCount()),
+                    state(DKPrefBool(DKKeyCoolerGeckoMgrEnabled) && DKPrefBool(DKKeyCoolerGeckoLimitPreload),DKCoolerGeckoPreloadHookedMethodCount()),
+                    state(DKPrefBool(DKKeyCoolerFilterGeckoChannels),DKCoolerForestHookedMethodCount()),
                     DKCoolerLastCleanSummary(),
                     (unsigned long long)DKCoolerALogSinkHitCount(),
                     (unsigned long long)DKCoolerForestBlockedHitCount(),

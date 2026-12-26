@@ -1,4 +1,6 @@
 #pragma once
+static NSString *const DKKeyCoolerMiniPreload = @"DYKillerCoolerMiniPreload";
+static NSString *const DKKeyCoolerMiniCache = @"DYKillerCoolerMiniCache";
 static NSString *const DKKeyCommentTopRadius     = @"DYKillerCommentTopRadius";
 static NSString *const DKKeyExtHideLikeButton = @"DYKillerExtHideLikeButton";
 static NSString *const DKKeyExtHideLikeCount = @"DYKillerExtHideLikeCount";
